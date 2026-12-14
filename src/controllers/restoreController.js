@@ -1,0 +1,262 @@
+const mongoose = require("mongoose");
+const Entry = require("../models/Entry");
+const Category = require("../models/Category");
+const IncomeSource = require("../models/IncomeSource");
+const MonthlyRecord = require("../models/MonthlyRecord");
+const Settings = require("../models/Settings");
+const RecurringEntry = require("../models/RecurringEntry");
+const EntryHistory = require("../models/EntryHistory");
+const DashboardLayout = require("../models/DashboardLayout");
+const asyncHandler = require("../utils/asyncHandler");
+const { isValidDateKey } = require("../utils/helpers");
+const { ALLOWED: SETTINGS_KEYS } = require("./settingsController");
+
+const LIMITS = { entries: 15000, categories: 200, incomeSources: 200, monthlyRecords: 600, recurringEntries: 100 };
+const ENTRY_TYPES = ["expense", "income", "withdrawal", "inflow", "lend", "repay_in", "borrow", "repay_out"];
+const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+const bad = (res, message) => res.status(400).json({ success: false, message });
+const low = (s) => String(s || "").trim().toLowerCase();
+const asDate = (v) => {
+    const d = v ? new Date(v) : null;
+    return d && !Number.isNaN(d.getTime()) ? d : undefined;
+};
+const newId = () => new mongoose.Types.ObjectId();
+
+// Runs fn(session) in a transaction (Atlas supports them), so a failed restore never leaves half of the data.
+// A local MongoDB without a replica set cannot do transactions: then it runs without one.
+const atomic = async (fn) => {
+    const session = await mongoose.startSession();
+    try {
+        let out;
+        await session.withTransaction(async () => {
+            out = await fn(session);
+        });
+        return out;
+    } catch (err) {
+        if (/replica set|Transaction numbers/i.test(String(err.message))) return fn(null);
+        throw err;
+    } finally {
+        session.endSession();
+    }
+};
+
+// POST /api/restore  { mode: "replace" | "merge", backup: <the JSON file from Download backup> }
+//   replace: deletes this account's entries, categories, sources, month records and recurring rules, then loads the backup.
+//   merge:   keeps what is here. Categories / sources are matched by name, duplicate entries are skipped.
+// Every id inside the backup is replaced by a new one, so a backup can never touch another account.
+const restore = asyncHandler(async (req, res) => {
+    const { mode, backup } = req.body || {};
+    if (!["replace", "merge"].includes(mode)) return bad(res, 'mode must be "replace" or "merge"');
+    if (!backup || backup.app !== "TakaPoysha") return bad(res, "This is not a TakaPoysha backup file");
+
+    const lists = {};
+    for (const key of Object.keys(LIMITS)) {
+        const list = backup[key] === undefined ? [] : backup[key];
+        if (!Array.isArray(list)) return bad(res, `Backup problem: ${key} must be a list`);
+        if (list.length > LIMITS[key]) return bad(res, `Backup too big: ${key} has more than ${LIMITS[key]} items`);
+        lists[key] = list;
+    }
+    if (mode === "replace" && lists.entries.length === 0 && lists.categories.length === 0) return bad(res, "The backup is empty");
+
+    const userId = req.user._id;
+    const merge = mode === "merge";
+
+    // ---------- 1. build everything in memory (nothing is written yet)
+    const existingCats = merge ? await Category.find({ userId }).lean() : [];
+    const existingSrcs = merge ? await IncomeSource.find({ userId }).lean() : [];
+    const catByName = new Map(existingCats.map((c) => [low(c.name), c]));
+    const srcByName = new Map(existingSrcs.map((s) => [`${s.kind}|${low(s.name)}`, s]));
+    const catMap = new Map(); // old id -> new/matched id
+    const srcMap = new Map();
+    const newCats = [];
+    const newSrcs = [];
+    let catOrder = existingCats.reduce((m, c) => Math.max(m, c.order + 1), 0);
+    let srcOrder = existingSrcs.reduce((m, s) => Math.max(m, s.order + 1), 0);
+
+    lists.categories.forEach((c, i) => {
+        const name = String(c?.name || c?.names?.en || c?.names?.bn || "").trim().slice(0, 60);
+        if (!name || !c._id) return;
+        const hit = catByName.get(low(name));
+        if (hit) return catMap.set(String(c._id), hit._id);
+        const doc = {
+            _id: newId(),
+            userId,
+            name,
+            names: { en: String(c.names?.en || "").slice(0, 60), bn: String(c.names?.bn || "").slice(0, 60) },
+            color: String(c.color || "#7F7F7F").slice(0, 20),
+            icon: String(c.icon || "").slice(0, 40),
+            order: merge ? catOrder++ : Number.isFinite(c.order) ? c.order : i,
+            isActive: c.isActive !== false,
+            isFocus: !!c.isFocus,
+            monthlyBudget: Math.max(Number(c.monthlyBudget) || 0, 0),
+        };
+        catMap.set(String(c._id), doc._id);
+        catByName.set(low(name), doc);
+        newCats.push(doc);
+    });
+
+    lists.incomeSources.forEach((s, i) => {
+        const name = String(s?.name || s?.names?.en || s?.names?.bn || "").trim().slice(0, 60);
+        const kind = s?.kind === "inflow" ? "inflow" : "income";
+        if (!name || !s._id) return;
+        const hit = srcByName.get(`${kind}|${low(name)}`);
+        if (hit) return srcMap.set(String(s._id), hit._id);
+        const doc = {
+            _id: newId(),
+            userId,
+            name,
+            names: { en: String(s.names?.en || "").slice(0, 60), bn: String(s.names?.bn || "").slice(0, 60) },
+            kind,
+            receivedIn: kind === "inflow" || s.receivedIn === "wallet" ? "wallet" : "bank",
+            color: String(s.color || "#7F7F7F").slice(0, 20),
+            group: ["earned", "family", "savings", "loan", "other"].includes(s.group) ? s.group : "other",
+            countsAsIncome: kind === "income",
+            order: merge ? srcOrder++ : Number.isFinite(s.order) ? s.order : i,
+            isActive: s.isActive !== false,
+        };
+        srcMap.set(String(s._id), doc._id);
+        srcByName.set(`${kind}|${low(name)}`, doc);
+        newSrcs.push(doc);
+    });
+
+    let skippedBad = 0;
+    const entryDocs = [];
+    lists.entries.forEach((e) => {
+        const amount = Number(e?.amount);
+        if (!e || !ENTRY_TYPES.includes(e.type) || !isValidDateKey(e.dateKey) || !Number.isFinite(amount) || amount === 0) {
+            skippedBad += 1;
+            return;
+        }
+        const doc = {
+            userId,
+            type: e.type,
+            dateKey: e.dateKey,
+            description: String(e.description || "").trim().slice(0, 200),
+            amount,
+            note: String(e.note || "").trim().slice(0, 500),
+            tags: Array.isArray(e.tags) ? e.tags.map((t) => String(t).slice(0, 30)).slice(0, 10) : [],
+            paymentMethod: String(e.paymentMethod || "").slice(0, 40),
+            person: String(e.person || "").trim().slice(0, 80),
+            createdAt: asDate(e.createdAt),
+            updatedAt: asDate(e.updatedAt),
+        };
+        if (e.categoryId && catMap.has(String(e.categoryId))) doc.categoryId = catMap.get(String(e.categoryId));
+        if (e.sourceId && srcMap.has(String(e.sourceId))) doc.sourceId = srcMap.get(String(e.sourceId));
+        entryDocs.push(doc);
+    });
+
+    // merge: skip entries that are already here (same rule as the Excel import)
+    let skippedDup = 0;
+    let toInsert = entryDocs;
+    if (merge && entryDocs.length) {
+        const dates = entryDocs.map((d) => d.dateKey).sort();
+        const existing = await Entry.find({ userId, deletedAt: null, dateKey: { $gte: dates[0], $lte: dates[dates.length - 1] } })
+            .select("type dateKey categoryId sourceId description amount person")
+            .lean();
+        const keyOf = (d) => [d.type, d.dateKey, d.amount, low(d.description), String(d.categoryId || d.sourceId || ""), low(d.person)].join("|");
+        const seen = {};
+        existing.forEach((d) => {
+            const k = keyOf(d);
+            seen[k] = (seen[k] || 0) + 1;
+        });
+        toInsert = entryDocs.filter((d) => {
+            const k = keyOf(d);
+            if (seen[k] > 0) {
+                seen[k] -= 1;
+                skippedDup += 1;
+                return false;
+            }
+            return true;
+        });
+    }
+
+    const monthDocs = lists.monthlyRecords
+        .filter((m) => m && MONTH_RE.test(m.monthKey || ""))
+        .map((m) => ({
+            userId,
+            monthKey: m.monthKey,
+            adjustment: { amount: Number(m.adjustment?.amount) || 0, note: String(m.adjustment?.note || "").slice(0, 200) },
+            bankAdjustment: { amount: Number(m.bankAdjustment?.amount) || 0, note: String(m.bankAdjustment?.note || "").slice(0, 200) },
+            salary: Math.max(Number(m.salary) || 0, 0),
+            cashCount: {
+                notes: m.cashCount?.notes && typeof m.cashCount.notes === "object" ? m.cashCount.notes : {},
+                coins: Math.max(Number(m.cashCount?.coins) || 0, 0),
+            },
+        }));
+
+    const ruleDocs = merge
+        ? []
+        : lists.recurringEntries
+              .filter((r) => r && ["expense", "income", "withdrawal", "inflow"].includes(r.type) && MONTH_RE.test(r.startMonth || "") && Number.isFinite(Number(r.amount)) && Number(r.amount) !== 0)
+              .map((r) => ({
+                  userId,
+                  type: r.type,
+                  categoryId: r.type === "expense" ? catMap.get(String(r.categoryId)) : undefined,
+                  sourceId: r.type === "income" || r.type === "inflow" ? srcMap.get(String(r.sourceId)) : undefined,
+                  description: String(r.description || "").slice(0, 200),
+                  amount: Number(r.amount),
+                  dayOfMonth: Math.min(Math.max(parseInt(r.dayOfMonth, 10) || 1, 1), 31),
+                  startMonth: r.startMonth,
+                  endMonth: MONTH_RE.test(r.endMonth || "") ? r.endMonth : "",
+                  isActive: r.isActive !== false,
+                  lastDateKey: isValidDateKey(r.lastDateKey) ? r.lastDateKey : "",
+              }))
+              .filter((r) => (r.type === "expense" ? r.categoryId : r.type === "withdrawal" ? true : r.sourceId));
+
+    // ---------- 2. write (one transaction)
+    const counts = await atomic(async (session) => {
+        const opt = session ? { session } : {};
+        if (!merge) {
+            // one after another: a transaction must not run parallel operations
+            for (const Model of [Entry, MonthlyRecord, Category, IncomeSource, RecurringEntry, EntryHistory]) await Model.deleteMany({ userId }, opt);
+        }
+        if (newCats.length) await Category.insertMany(newCats, opt);
+        if (newSrcs.length) await IncomeSource.insertMany(newSrcs, opt);
+        for (let i = 0; i < toInsert.length; i += 1000) await Entry.insertMany(toInsert.slice(i, i + 1000), opt);
+        if (ruleDocs.length) await RecurringEntry.insertMany(ruleDocs, opt);
+
+        let months = 0;
+        if (monthDocs.length) {
+            const ops = monthDocs.map((m) => {
+                const { userId: u, monthKey, ...fields } = m;
+                // replace: overwrite. merge: only fill months that have no record yet.
+                return { updateOne: { filter: { userId: u, monthKey }, update: merge ? { $setOnInsert: fields } : { $set: fields }, upsert: true } };
+            });
+            const r = await MonthlyRecord.bulkWrite(ops, opt);
+            months = (r.upsertedCount || 0) + (merge ? 0 : r.modifiedCount || 0);
+        }
+
+        if (!merge && backup.settings && typeof backup.settings === "object") {
+            let settings = await Settings.findOne({ userId }).session(session);
+            if (!settings) settings = new Settings({ userId });
+            SETTINGS_KEYS.forEach((key) => {
+                let value = backup.settings[key];
+                if (value === undefined) return;
+                if (key === "focusCategoryIds") value = (Array.isArray(value) ? value : []).map((id) => catMap.get(String(id))).filter(Boolean);
+                settings.set(key, value);
+            });
+            await settings.save(opt);
+        }
+        if (!merge && backup.dashboardLayout && Array.isArray(backup.dashboardLayout.widgets)) {
+            await DashboardLayout.updateOne({ userId }, { $set: { widgets: backup.dashboardLayout.widgets.slice(0, 40) } }, { upsert: true, ...opt });
+        }
+        return { months };
+    });
+
+    res.status(201).json({
+        success: true,
+        data: {
+            mode,
+            categories: newCats.length,
+            incomeSources: newSrcs.length,
+            entries: toInsert.length,
+            skippedDuplicates: skippedDup,
+            skippedInvalid: skippedBad,
+            monthRecords: counts.months,
+            recurringEntries: ruleDocs.length,
+        },
+    });
+});
+
+module.exports = { restore };

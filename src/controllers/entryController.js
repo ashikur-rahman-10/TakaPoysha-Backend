@@ -1,0 +1,335 @@
+const mongoose = require("mongoose");
+const Entry = require("../models/Entry");
+const Category = require("../models/Category");
+const IncomeSource = require("../models/IncomeSource");
+const MonthlyRecord = require("../models/MonthlyRecord");
+const asyncHandler = require("../utils/asyncHandler");
+const EntryHistory = require("../models/EntryHistory");
+const { isObjectId, isValidDateKey, escapeRegex } = require("../utils/helpers");
+const history = require("../utils/history");
+
+const LOAN_TYPES = ["lend", "repay_in", "borrow", "repay_out"];
+const TYPES = ["expense", "income", "withdrawal", "inflow", ...LOAN_TYPES];
+// An entry may change its type inside its own group (money out of the wallet / money into the wallet).
+// Example: an "Other cash in" entry that was really a loan paid back becomes "repay_in".
+const OUT_GROUP = ["expense", "lend", "repay_out"];
+const IN_GROUP = ["inflow", "withdrawal", "repay_in", "borrow"];
+
+const bad = (res, message, extra = {}) => res.status(400).json({ success: false, message, ...extra });
+
+// expense -> category. income / inflow -> source. withdrawal and loans have neither (loans have a person).
+const refFieldOf = (type) => (type === "expense" ? "categoryId" : type === "income" || type === "inflow" ? "sourceId" : null);
+const isLoan = (type) => LOAN_TYPES.includes(type);
+
+// Checks that every id belongs to this user (and, for sources, has the right kind). Returns a Set of valid ids.
+const validRefIds = async (userId, type, ids) => {
+    const unique = [...new Set(ids.map(String))];
+    if (type === "expense") {
+        const found = await Category.find({ _id: { $in: unique }, userId }).select("_id").lean();
+        return new Set(found.map((f) => String(f._id)));
+    }
+    const found = await IncomeSource.find({ _id: { $in: unique }, userId, kind: type }).select("_id").lean();
+    return new Set(found.map((f) => String(f._id)));
+};
+
+const refMessage = (type) => (type === "expense" ? "Category required" : type === "income" ? "Income source required" : "Cash-in source required");
+const cleanPerson = (v) => String(v || "").trim().replace(/\s+/g, " ").slice(0, 80);
+
+// tags: ["rent", "family"] or "rent, family" -> max 10 short unique tags
+const cleanTags = (v) => {
+    const list = Array.isArray(v) ? v : String(v || "").split(",");
+    return [...new Set(list.map((t) => String(t).trim().replace(/^#/, "").slice(0, 30)).filter(Boolean))].slice(0, 10);
+};
+const cleanPayment = (v) => String(v || "").trim().slice(0, 40);
+
+const parseAmount = (v) => {
+    if (v === "" || v === null || v === undefined) return NaN;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : NaN;
+};
+
+// GET /api/entries?from&to&type&categoryId&sourceId&q&deleted=1&page&limit
+const list = asyncHandler(async (req, res) => {
+    const { from, to, type, categoryId, sourceId, q, deleted, tag, paymentMethod } = req.query;
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
+
+    const filter = { userId: req.user._id, deletedAt: deleted === "1" ? { $ne: null } : null };
+    if (from || to) {
+        filter.dateKey = {};
+        if (from) filter.dateKey.$gte = from;
+        if (to) filter.dateKey.$lte = to;
+    }
+    if (TYPES.includes(type)) filter.type = type;
+    if (type === "loan") filter.type = { $in: LOAN_TYPES };
+    if (categoryId && isObjectId(categoryId)) filter.categoryId = new mongoose.Types.ObjectId(categoryId);
+    if (sourceId && isObjectId(sourceId)) filter.sourceId = new mongoose.Types.ObjectId(sourceId);
+    if (tag) filter.tags = String(tag).trim();
+    if (paymentMethod) filter.paymentMethod = String(paymentMethod);
+    if (q) {
+        const rx = { $regex: escapeRegex(q), $options: "i" };
+        filter.$or = [{ description: rx }, { person: rx }, { note: rx }, { tags: rx }];
+    }
+
+    const [items, total, sums] = await Promise.all([
+        Entry.find(filter)
+            .sort({ dateKey: -1, createdAt: -1 })
+            .skip((page - 1) * limit)
+            .limit(limit)
+            .lean(),
+        Entry.countDocuments(filter),
+        Entry.aggregate([{ $match: filter }, { $group: { _id: "$type", total: { $sum: "$amount" } } }]),
+    ]);
+
+    const totals = Object.fromEntries(TYPES.map((t) => [t, 0]));
+    sums.forEach((s) => {
+        totals[s._id] = s.total;
+    });
+
+    res.json({ success: true, data: { items, total, page, limit, totals } });
+});
+
+// POST /api/entries/bulk  { type, dateKey, rows: [{ categoryId|sourceId|person, description, amount, dateKey? }] }
+const bulkCreate = asyncHandler(async (req, res) => {
+    const { type, dateKey, rows } = req.body || {};
+    if (!TYPES.includes(type)) return bad(res, "Invalid type");
+    if (!Array.isArray(rows) || rows.length === 0) return bad(res, "No rows to save");
+    if (rows.length > 200) return bad(res, "Too many rows (max 200)");
+    if (dateKey !== undefined && !isValidDateKey(dateKey)) return bad(res, "Invalid date");
+
+    const refField = refFieldOf(type);
+    const validIds = refField
+        ? await validRefIds(
+              req.user._id,
+              type,
+              rows.map((r) => r[refField]).filter((id) => isObjectId(id))
+          )
+        : new Set();
+
+    const errors = [];
+    const docs = rows.map((row, i) => {
+        const rowDate = row.dateKey || dateKey;
+        const amount = parseAmount(row.amount);
+        if (!isValidDateKey(rowDate)) errors.push({ row: i, field: "dateKey", message: "Invalid date" });
+        if (refField && (!isObjectId(row[refField]) || !validIds.has(String(row[refField])))) {
+            errors.push({ row: i, field: refField, message: refMessage(type) });
+        }
+        if (isLoan(type) && !cleanPerson(row.person)) errors.push({ row: i, field: "person", message: "Person required" });
+        if (Number.isNaN(amount) || amount === 0) errors.push({ row: i, field: "amount", message: "Amount must be a number" });
+        const doc = {
+            userId: req.user._id,
+            type,
+            dateKey: rowDate,
+            description: String(row.description || "").trim().slice(0, 200),
+            amount,
+            tags: cleanTags(row.tags),
+            paymentMethod: cleanPayment(row.paymentMethod),
+        };
+        if (refField) doc[refField] = row[refField];
+        if (isLoan(type)) doc.person = cleanPerson(row.person);
+        return doc;
+    });
+
+    if (errors.length) return bad(res, `Row ${errors[0].row + 1}: ${errors[0].message}`, { errors });
+
+    const created = await Entry.insertMany(docs);
+    await history.log(created.map((e) => ({ userId: req.user._id, entryId: e._id, action: "create", summary: history.describe(e) })));
+    res.status(201).json({ success: true, data: { count: created.length, items: created } });
+});
+
+// PATCH /api/entries/:id   (may also change `type` inside its group, see OUT_GROUP / IN_GROUP)
+const update = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    if (!isObjectId(id)) return bad(res, "Invalid id");
+    const entry = await Entry.findOne({ _id: id, userId: req.user._id, deletedAt: null });
+    if (!entry) return res.status(404).json({ success: false, message: "Entry not found" });
+
+    const body = req.body || {};
+    const before = history.snapshot(entry);
+    const oldType = entry.type;
+    let type = oldType;
+    if (body.type !== undefined && body.type !== oldType) {
+        const sameGroup = (OUT_GROUP.includes(oldType) && OUT_GROUP.includes(body.type)) || (IN_GROUP.includes(oldType) && IN_GROUP.includes(body.type));
+        if (!sameGroup) return bad(res, "This entry cannot be changed to that type");
+        type = body.type;
+    }
+
+    if (body.dateKey !== undefined) {
+        if (!isValidDateKey(body.dateKey)) return bad(res, "Invalid date");
+        entry.dateKey = body.dateKey;
+    }
+    if (body.amount !== undefined) {
+        const amount = parseAmount(body.amount);
+        if (Number.isNaN(amount) || amount === 0) return bad(res, "Amount must be a number");
+        entry.amount = amount;
+    }
+
+    // what this type needs: a category, a source, a person, or nothing
+    const refField = refFieldOf(type);
+    const typeChanged = type !== oldType;
+    if (refField) {
+        const next = body[refField] !== undefined ? body[refField] : typeChanged ? undefined : entry[refField];
+        const ok = next && isObjectId(String(next)) && (await validRefIds(req.user._id, type, [String(next)])).has(String(next));
+        if (!ok) return bad(res, refMessage(type));
+        entry[refField] = next;
+    }
+    ["categoryId", "sourceId"].forEach((f) => {
+        if (f !== refField) entry[f] = undefined; // not used by this type any more
+    });
+    if (isLoan(type)) {
+        const person = cleanPerson(body.person !== undefined ? body.person : entry.person);
+        if (!person) return bad(res, "Person required");
+        entry.person = person;
+    } else {
+        entry.person = "";
+    }
+
+    entry.type = type;
+    if (body.description !== undefined) entry.description = String(body.description).trim().slice(0, 200);
+    if (body.note !== undefined) entry.note = String(body.note).trim().slice(0, 500);
+    if (body.tags !== undefined) entry.tags = cleanTags(body.tags);
+    if (body.paymentMethod !== undefined) entry.paymentMethod = cleanPayment(body.paymentMethod);
+
+    await entry.save();
+    const changes = history.diff(before, history.snapshot(entry));
+    if (changes.length) await history.log({ userId: req.user._id, entryId: entry._id, action: "update", changes });
+    res.json({ success: true, data: entry });
+});
+
+// DELETE /api/entries/:id (soft delete -> Trash)
+const remove = asyncHandler(async (req, res) => {
+    if (!isObjectId(req.params.id)) return bad(res, "Invalid id");
+    const entry = await Entry.findOneAndUpdate(
+        { _id: req.params.id, userId: req.user._id, deletedAt: null },
+        { $set: { deletedAt: new Date() } },
+        { new: true }
+    );
+    if (!entry) return res.status(404).json({ success: false, message: "Entry not found" });
+    await history.log({ userId: req.user._id, entryId: entry._id, action: "delete", summary: history.describe(entry) });
+    res.json({ success: true, data: { deleted: true } });
+});
+
+// POST /api/entries/:id/restore
+const restore = asyncHandler(async (req, res) => {
+    if (!isObjectId(req.params.id)) return bad(res, "Invalid id");
+    const entry = await Entry.findOneAndUpdate(
+        { _id: req.params.id, userId: req.user._id, deletedAt: { $ne: null } },
+        { $set: { deletedAt: null } },
+        { new: true }
+    );
+    if (!entry) return res.status(404).json({ success: false, message: "Entry not found" });
+    res.json({ success: true, data: entry });
+});
+
+// GET /api/entries/suggestions?type=expense -> most used descriptions (+ their category/source)
+const suggestions = asyncHandler(async (req, res) => {
+    const type = TYPES.includes(req.query.type) ? req.query.type : "expense";
+    const refField = refFieldOf(type);
+    const rows = await Entry.aggregate([
+        { $match: { userId: req.user._id, type, deletedAt: null, description: { $ne: "" } } },
+        {
+            $group: {
+                _id: { d: { $toLower: "$description" }, r: refField ? `$${refField}` : null },
+                description: { $first: "$description" },
+                count: { $sum: 1 },
+            },
+        },
+        { $sort: { count: -1 } },
+        { $limit: 300 },
+    ]);
+    res.json({ success: true, data: rows.map((r) => ({ description: r.description, refId: r._id.r, count: r.count })) });
+});
+
+// POST /api/entries/delete-all  { confirm: "DELETE" } -> removes every entry and month adjustment of this user
+// (settings, categories and sources stay). Useful before importing the Excel file again.
+const deleteAll = asyncHandler(async (req, res) => {
+    if (req.body?.confirm !== "DELETE") return bad(res, 'Send { "confirm": "DELETE" } to confirm');
+    const [entries, months] = await Promise.all([Entry.deleteMany({ userId: req.user._id }), MonthlyRecord.deleteMany({ userId: req.user._id }), EntryHistory.deleteMany({ userId: req.user._id })]);
+    res.json({ success: true, data: { entries: entries.deletedCount, months: months.deletedCount } });
+});
+
+// POST /api/entries/bulk-update  { ids: [...], action, value }
+//   action "delete"      -> move to Trash
+//   action "restore"     -> take back from Trash
+//   action "setDate"     -> value: "2026-12-01"
+//   action "setCategory" -> value: categoryId (only expense entries are changed)
+//   action "setSource"   -> value: sourceId   (only income / other cash in entries of the same kind are changed)
+//   action "setPayment"  -> value: payment method text
+//   action "addTag"      -> value: tag text
+const bulkUpdate = asyncHandler(async (req, res) => {
+    const { ids, action, value } = req.body || {};
+    const list = Array.isArray(ids) ? [...new Set(ids.map(String))].filter(isObjectId) : [];
+    if (!list.length) return bad(res, "Select at least one entry");
+    if (list.length > 500) return bad(res, "Too many entries (max 500)");
+    const userId = req.user._id;
+    const base = { _id: { $in: list }, userId };
+    let result;
+    let changed = [];
+
+    if (action === "delete") {
+        const found = await Entry.find({ ...base, deletedAt: null }).lean();
+        result = await Entry.updateMany({ ...base, deletedAt: null }, { $set: { deletedAt: new Date() } });
+        changed = found.map((e) => ({ entryId: e._id, summary: `deleted: ${history.describe(e)}` }));
+    } else if (action === "restore") {
+        const found = await Entry.find({ ...base, deletedAt: { $ne: null } }).lean();
+        result = await Entry.updateMany({ ...base, deletedAt: { $ne: null } }, { $set: { deletedAt: null } });
+        changed = found.map((e) => ({ entryId: e._id, summary: `restored: ${history.describe(e)}` }));
+    } else {
+        const live = { ...base, deletedAt: null };
+        let filter = live;
+        let update;
+        let field;
+        if (action === "setDate") {
+            if (!isValidDateKey(value)) return bad(res, "Invalid date");
+            update = { dateKey: value };
+            field = "dateKey";
+        } else if (action === "setCategory") {
+            if (!isObjectId(value) || !(await Category.exists({ _id: value, userId }))) return bad(res, "Category not found");
+            filter = { ...live, type: "expense" };
+            update = { categoryId: value };
+            field = "categoryId";
+        } else if (action === "setSource") {
+            const src = isObjectId(value) ? await IncomeSource.findOne({ _id: value, userId }).lean() : null;
+            if (!src) return bad(res, "Source not found");
+            filter = { ...live, type: src.kind === "inflow" ? "inflow" : "income" };
+            update = { sourceId: value };
+            field = "sourceId";
+        } else if (action === "setPayment") {
+            update = { paymentMethod: cleanPayment(value) };
+            field = "paymentMethod";
+        } else if (action === "addTag") {
+            const tag = cleanTags(value)[0];
+            if (!tag) return bad(res, "Tag required");
+            const found = await Entry.find({ ...live, tags: { $ne: tag } }).select("_id").lean();
+            result = await Entry.updateMany({ ...live, tags: { $ne: tag } }, { $addToSet: { tags: tag } });
+            changed = found.map((e) => ({ entryId: e._id, changes: [{ field: "tags", from: "", to: `+${tag}` }] }));
+        } else {
+            return bad(res, "Unknown action");
+        }
+        if (update) {
+            const found = await Entry.find(filter).lean();
+            result = await Entry.updateMany(filter, { $set: update });
+            changed = found
+                .filter((e) => String(e[field] ?? "") !== String(update[field]))
+                .map((e) => ({ entryId: e._id, changes: [{ field, from: String(e[field] ?? ""), to: String(update[field]) }] }));
+        }
+    }
+
+    await history.log(changed.map((c) => ({ userId, action: "bulk", ...c })));
+    res.json({ success: true, data: { matched: result.matchedCount, changed: result.modifiedCount } });
+});
+
+// GET /api/entries/:id/history  and  GET /api/history?limit=100 (latest changes of every entry)
+const entryHistory = asyncHandler(async (req, res) => {
+    if (!isObjectId(req.params.id)) return bad(res, "Invalid id");
+    const items = await EntryHistory.find({ userId: req.user._id, entryId: req.params.id }).sort({ at: -1 }).limit(100).lean();
+    res.json({ success: true, data: items });
+});
+
+const recentHistory = asyncHandler(async (req, res) => {
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 300);
+    const items = await EntryHistory.find({ userId: req.user._id }).sort({ at: -1 }).limit(limit).lean();
+    res.json({ success: true, data: items });
+});
+
+module.exports = { list, bulkCreate, bulkUpdate, update, remove, restore, suggestions, deleteAll, entryHistory, recentHistory, LOAN_TYPES };
