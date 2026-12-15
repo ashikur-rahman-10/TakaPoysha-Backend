@@ -251,6 +251,9 @@ const getMonthReport = async (userId, monthKey) => {
     const opening = await openingBefore(userId, settings, srcById, monthKey, from, to);
     const adjustment = record?.adjustment || { amount: 0, note: "" };
     const bankAdjustment = record?.bankAdjustment || { amount: 0, note: "" };
+    const placeDelta = (place) => sum(transfers, (e) => (e.toAccount === place ? e.amount : 0) - (e.fromAccount === place ? e.amount : 0));
+    const walletTransfer = placeDelta("wallet");
+    const bankTransfer = placeDelta("bank");
     const bank = {
         opening: opening.bank,
         income: incomeToBank,
@@ -265,9 +268,6 @@ const getMonthReport = async (userId, monthKey) => {
     const loanIn = loanMain("repay_in") + loanMain("borrow"); // loan money that came into the wallet
     const loanOut = loanMain("lend") + loanMain("repay_out"); // loan money that left the wallet
     const expenseMain = sum(mainOf(expenses), (e) => e.amount);
-    const placeDelta = (place) => sum(transfers, (e) => (e.toAccount === place ? e.amount : 0) - (e.fromAccount === place ? e.amount : 0));
-    const walletTransfer = placeDelta("wallet");
-    const bankTransfer = placeDelta("bank");
     const wallet = {
         opening: opening.wallet,
         withdrawals: withdrawalTotal,
