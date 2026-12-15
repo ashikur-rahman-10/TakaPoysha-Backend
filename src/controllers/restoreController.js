@@ -45,6 +45,8 @@ const atomic = async (fn) => {
 // POST /api/restore  { mode: "replace" | "merge", backup: <the JSON file from Download backup> }
 //   replace: deletes this account's entries, categories, sources, month records and recurring rules, then loads the backup.
 //   merge:   keeps what is here. Categories / sources are matched by name, duplicate entries are skipped.
+//            If this account has no entries yet (fresh sign-up), merge is a normal restore: the backup's settings, month
+//            records, recurring rules and each source's "received in" come with it, or the balances would not match.
 // Every id inside the backup is replaced by a new one, so a backup can never touch another account.
 const restore = asyncHandler(async (req, res) => {
     const { mode, backup } = req.body || {};
@@ -62,6 +64,8 @@ const restore = asyncHandler(async (req, res) => {
 
     const userId = req.user._id;
     const merge = mode === "merge";
+    const fresh = merge && (await Entry.countDocuments({ userId })) === 0;
+    const applySettings = !merge || fresh; // settings, month records, recurring rules, dashboard layout
 
     // ---------- 1. build everything in memory (nothing is written yet)
     const existingCats = merge ? await Category.find({ userId }).lean() : [];
@@ -72,6 +76,8 @@ const restore = asyncHandler(async (req, res) => {
     const srcMap = new Map();
     const newCats = [];
     const newSrcs = [];
+    const srcFixes = []; // fresh account: matched sources take the backup's "received in"
+    const srcDiffers = []; // account with data: matched sources keep their own "received in" (names listed in the result)
     let catOrder = existingCats.reduce((m, c) => Math.max(m, c.order + 1), 0);
     let srcOrder = existingSrcs.reduce((m, s) => Math.max(m, s.order + 1), 0);
 
@@ -101,15 +107,23 @@ const restore = asyncHandler(async (req, res) => {
         const name = String(s?.name || s?.names?.en || s?.names?.bn || "").trim().slice(0, 60);
         const kind = s?.kind === "inflow" ? "inflow" : "income";
         if (!name || !s._id) return;
+        const receivedIn = s.receivedIn === "bank" ? "bank" : s.receivedIn === "wallet" || kind === "inflow" ? "wallet" : "bank";
         const hit = srcByName.get(`${kind}|${low(name)}`);
-        if (hit) return srcMap.set(String(s._id), hit._id);
+        if (hit) {
+            srcMap.set(String(s._id), hit._id);
+            if (hit.receivedIn !== receivedIn) {
+                if (fresh) srcFixes.push({ _id: hit._id, receivedIn });
+                else srcDiffers.push(name);
+            }
+            return;
+        }
         const doc = {
             _id: newId(),
             userId,
             name,
             names: { en: String(s.names?.en || "").slice(0, 60), bn: String(s.names?.bn || "").slice(0, 60) },
             kind,
-            receivedIn: s.receivedIn === "bank" ? "bank" : s.receivedIn === "wallet" || kind === "inflow" ? "wallet" : "bank",
+            receivedIn,
             color: String(s.color || "#7F7F7F").slice(0, 20),
             group: ["earned", "family", "savings", "loan", "other"].includes(s.group) ? s.group : "other",
             countsAsIncome: kind === "income",
@@ -228,7 +242,7 @@ const restore = asyncHandler(async (req, res) => {
             },
         }));
 
-    const ruleDocs = merge
+    const ruleDocs = !applySettings
         ? []
         : lists.recurringEntries
               .filter((r) => r && ["expense", "income", "withdrawal", "inflow"].includes(r.type) && MONTH_RE.test(r.startMonth || "") && Number.isFinite(Number(r.amount)) && Number(r.amount) !== 0)
@@ -256,6 +270,7 @@ const restore = asyncHandler(async (req, res) => {
         }
         if (newCats.length) await Category.insertMany(newCats, opt);
         if (newSrcs.length) await IncomeSource.insertMany(newSrcs, opt);
+        for (const f of srcFixes) await IncomeSource.updateOne({ _id: f._id, userId }, { $set: { receivedIn: f.receivedIn } }, opt);
         if (newAccts.length) await Account.insertMany(newAccts, opt);
         for (let i = 0; i < toInsert.length; i += 1000) await Entry.insertMany(toInsert.slice(i, i + 1000), opt);
         if (ruleDocs.length) await RecurringEntry.insertMany(ruleDocs, opt);
@@ -264,14 +279,14 @@ const restore = asyncHandler(async (req, res) => {
         if (monthDocs.length) {
             const ops = monthDocs.map((m) => {
                 const { userId: u, monthKey, ...fields } = m;
-                // replace: overwrite. merge: only fill months that have no record yet.
-                return { updateOne: { filter: { userId: u, monthKey }, update: merge ? { $setOnInsert: fields } : { $set: fields }, upsert: true } };
+                // replace / fresh account: overwrite. merge into an account with data: only fill months that have no record yet.
+                return { updateOne: { filter: { userId: u, monthKey }, update: applySettings ? { $set: fields } : { $setOnInsert: fields }, upsert: true } };
             });
             const r = await MonthlyRecord.bulkWrite(ops, opt);
-            months = (r.upsertedCount || 0) + (merge ? 0 : r.modifiedCount || 0);
+            months = (r.upsertedCount || 0) + (applySettings ? r.modifiedCount || 0 : 0);
         }
 
-        if (!merge && backup.settings && typeof backup.settings === "object") {
+        if (applySettings && backup.settings && typeof backup.settings === "object") {
             let settings = await Settings.findOne({ userId }).session(session);
             if (!settings) settings = new Settings({ userId });
             SETTINGS_KEYS.forEach((key) => {
@@ -282,7 +297,7 @@ const restore = asyncHandler(async (req, res) => {
             });
             await settings.save(opt);
         }
-        if (!merge && backup.dashboardLayout && Array.isArray(backup.dashboardLayout.widgets)) {
+        if (applySettings && backup.dashboardLayout && Array.isArray(backup.dashboardLayout.widgets)) {
             await DashboardLayout.updateOne({ userId }, { $set: { widgets: backup.dashboardLayout.widgets.slice(0, 40) } }, { upsert: true, ...opt });
         }
         return { months };
@@ -300,6 +315,8 @@ const restore = asyncHandler(async (req, res) => {
             skippedInvalid: skippedBad,
             monthRecords: counts.months,
             recurringEntries: ruleDocs.length,
+            settingsRestored: applySettings && !!backup.settings,
+            sourcesWithOtherReceivedIn: srcDiffers,
         },
     });
 });
