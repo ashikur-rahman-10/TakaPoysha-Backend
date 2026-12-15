@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const Entry = require("../models/Entry");
 const Category = require("../models/Category");
 const IncomeSource = require("../models/IncomeSource");
+const Account = require("../models/Account");
 const MonthlyRecord = require("../models/MonthlyRecord");
 const asyncHandler = require("../utils/asyncHandler");
 const EntryHistory = require("../models/EntryHistory");
@@ -9,7 +10,7 @@ const { isObjectId, isValidDateKey, escapeRegex } = require("../utils/helpers");
 const history = require("../utils/history");
 
 const LOAN_TYPES = ["lend", "repay_in", "borrow", "repay_out"];
-const TYPES = ["expense", "income", "withdrawal", "deposit", "inflow", ...LOAN_TYPES];
+const TYPES = ["expense", "income", "withdrawal", "deposit", "transfer", "inflow", ...LOAN_TYPES];
 // An entry may change its type inside its own group (money out of the wallet / money into the wallet).
 // Example: an "Other cash in" entry that was really a loan paid back becomes "repay_in".
 const OUT_GROUP = ["expense", "deposit", "lend", "repay_out"];
@@ -33,6 +34,32 @@ const validRefIds = async (userId, type, ids) => {
 };
 
 const refMessage = (type) => (type === "expense" ? "Category required" : type === "income" ? "Income source required" : "Cash-in source required");
+// Entries of these types never use an extra account (transfer has its own from / to)
+const noAccount = (type) => type === "withdrawal" || type === "deposit" || type === "transfer";
+const isPlace = (v) => v === "wallet" || v === "bank";
+
+// Which of these account ids belong to this user? -> Set of ids
+const ownedAccounts = async (userId, ids) => {
+    const unique = [...new Set(ids.filter((id) => isObjectId(String(id))).map(String))];
+    if (!unique.length) return new Set();
+    const found = await Account.find({ _id: { $in: unique }, userId }).select("_id").lean();
+    return new Set(found.map((f) => String(f._id)));
+};
+// "" / undefined -> no account (main wallet / bank). Returns { ok, value }.
+const checkAccount = (v, owned) => {
+    if (v === undefined || v === null || v === "") return { ok: true, value: undefined };
+    return owned.has(String(v)) ? { ok: true, value: String(v) } : { ok: false };
+};
+// transfer: from / to are "wallet", "bank" or an owned account id. Wallet <-> bank is a withdrawal / deposit, not a transfer.
+const checkTransfer = (from, to, owned) => {
+    const f = String(from || "");
+    const t = String(to || "");
+    const okPlace = (x) => isPlace(x) || owned.has(x);
+    if (!okPlace(f) || !okPlace(t)) return "Choose both accounts";
+    if (f === t) return "From and To must be different";
+    if (isPlace(f) && isPlace(t)) return "Use Bank withdrawal / Bank deposit for wallet and bank";
+    return "";
+};
 const cleanPerson = (v) => String(v || "").trim().replace(/\s+/g, " ").slice(0, 80);
 
 // tags: ["rent", "family"] or "rent, family" -> max 10 short unique tags
@@ -106,6 +133,11 @@ const bulkCreate = asyncHandler(async (req, res) => {
           )
         : new Set();
 
+    const owned = await ownedAccounts(
+        req.user._id,
+        rows.flatMap((r) => [r.accountId, r.fromAccount, r.toAccount]).filter(Boolean)
+    );
+
     const errors = [];
     const docs = rows.map((row, i) => {
         const rowDate = row.dateKey || dateKey;
@@ -126,6 +158,16 @@ const bulkCreate = asyncHandler(async (req, res) => {
             paymentMethod: cleanPayment(row.paymentMethod),
         };
         if (refField) doc[refField] = row[refField];
+        if (type === "transfer") {
+            const msg = checkTransfer(row.fromAccount, row.toAccount, owned);
+            if (msg) errors.push({ row: i, field: "fromAccount", message: msg });
+            doc.fromAccount = String(row.fromAccount || "");
+            doc.toAccount = String(row.toAccount || "");
+        } else if (!noAccount(type)) {
+            const acc = checkAccount(row.accountId, owned);
+            if (!acc.ok) errors.push({ row: i, field: "accountId", message: "Account not found" });
+            else if (acc.value) doc.accountId = acc.value;
+        }
         if (isLoan(type)) doc.person = cleanPerson(row.person);
         return doc;
     });
@@ -185,6 +227,23 @@ const update = asyncHandler(async (req, res) => {
     }
 
     entry.type = type;
+    if (type === "transfer") {
+        const from = body.fromAccount !== undefined ? body.fromAccount : entry.fromAccount;
+        const to = body.toAccount !== undefined ? body.toAccount : entry.toAccount;
+        const owned = await ownedAccounts(req.user._id, [from, to]);
+        const msg = checkTransfer(from, to, owned);
+        if (msg) return bad(res, msg);
+        entry.fromAccount = String(from);
+        entry.toAccount = String(to);
+        entry.accountId = undefined;
+    } else if (noAccount(type)) {
+        entry.accountId = undefined;
+    } else if (body.accountId !== undefined) {
+        const owned = await ownedAccounts(req.user._id, [body.accountId]);
+        const acc = checkAccount(body.accountId, owned);
+        if (!acc.ok) return bad(res, "Account not found");
+        entry.accountId = acc.value;
+    }
     if (body.description !== undefined) entry.description = String(body.description).trim().slice(0, 200);
     if (body.note !== undefined) entry.note = String(body.note).trim().slice(0, 500);
     if (body.tags !== undefined) entry.tags = cleanTags(body.tags);

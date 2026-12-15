@@ -1,6 +1,6 @@
 const EntryHistory = require("../models/EntryHistory");
 
-const FIELDS = ["type", "dateKey", "categoryId", "sourceId", "person", "description", "amount", "note", "tags", "paymentMethod"];
+const FIELDS = ["type", "dateKey", "categoryId", "sourceId", "person", "description", "amount", "note", "tags", "paymentMethod", "accountId", "fromAccount", "toAccount"];
 
 const norm = (v) => {
     if (v === null || v === undefined) return "";

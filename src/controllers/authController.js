@@ -2,6 +2,7 @@ const Settings = require("../models/Settings");
 const Entry = require("../models/Entry");
 const Category = require("../models/Category");
 const IncomeSource = require("../models/IncomeSource");
+const Account = require("../models/Account");
 const MonthlyRecord = require("../models/MonthlyRecord");
 const RecurringEntry = require("../models/RecurringEntry");
 const EntryHistory = require("../models/EntryHistory");
@@ -33,7 +34,7 @@ const sync = asyncHandler(async (req, res) => {
 const deleteAccount = asyncHandler(async (req, res) => {
     if (req.body?.confirm !== "DELETE") return res.status(400).json({ success: false, message: 'Send { "confirm": "DELETE" } to confirm' });
     const userId = req.user._id;
-    for (const Model of [Entry, Category, IncomeSource, MonthlyRecord, RecurringEntry, EntryHistory, DashboardLayout, Settings]) {
+    for (const Model of [Entry, Category, IncomeSource, Account, MonthlyRecord, RecurringEntry, EntryHistory, DashboardLayout, Settings]) {
         await Model.deleteMany({ userId });
     }
     await User.deleteOne({ _id: userId });

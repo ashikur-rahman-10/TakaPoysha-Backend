@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const Entry = require("../models/Entry");
 const Category = require("../models/Category");
 const IncomeSource = require("../models/IncomeSource");
+const Account = require("../models/Account");
 const MonthlyRecord = require("../models/MonthlyRecord");
 const Settings = require("../models/Settings");
 const RecurringEntry = require("../models/RecurringEntry");
@@ -11,8 +12,8 @@ const asyncHandler = require("../utils/asyncHandler");
 const { isValidDateKey } = require("../utils/helpers");
 const { ALLOWED: SETTINGS_KEYS } = require("./settingsController");
 
-const LIMITS = { entries: 15000, categories: 200, incomeSources: 200, monthlyRecords: 600, recurringEntries: 100 };
-const ENTRY_TYPES = ["expense", "income", "withdrawal", "deposit", "inflow", "lend", "repay_in", "borrow", "repay_out"];
+const LIMITS = { entries: 15000, categories: 200, incomeSources: 200, monthlyRecords: 600, recurringEntries: 100, accounts: 50 };
+const ENTRY_TYPES = ["expense", "income", "withdrawal", "deposit", "transfer", "inflow", "lend", "repay_in", "borrow", "repay_out"];
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
 const bad = (res, message) => res.status(400).json({ success: false, message });
@@ -120,6 +121,34 @@ const restore = asyncHandler(async (req, res) => {
         newSrcs.push(doc);
     });
 
+    // extra accounts (bKash ...): matched by name when merging
+    const existingAccts = merge ? await Account.find({ userId }).lean() : [];
+    const acctByName = new Map(existingAccts.map((a) => [low(a.name), a]));
+    const acctMap = new Map();
+    const newAccts = [];
+    let acctOrder = existingAccts.reduce((m, a) => Math.max(m, a.order + 1), 0);
+    lists.accounts.forEach((a, i) => {
+        const name = String(a?.name || a?.names?.en || a?.names?.bn || "").trim().slice(0, 60);
+        if (!name || !a._id) return;
+        const hit = acctByName.get(low(name));
+        if (hit) return acctMap.set(String(a._id), hit._id);
+        const doc = {
+            _id: newId(),
+            userId,
+            name,
+            names: { en: String(a.names?.en || "").slice(0, 60), bn: String(a.names?.bn || "").slice(0, 60) },
+            kind: ["mobile", "bank", "cash", "card", "other"].includes(a.kind) ? a.kind : "other",
+            color: String(a.color || "#7F7F7F").slice(0, 20),
+            openingBalance: Number(a.openingBalance) || 0,
+            order: merge ? acctOrder++ : Number.isFinite(a.order) ? a.order : i,
+            isActive: a.isActive !== false,
+        };
+        acctMap.set(String(a._id), doc._id);
+        acctByName.set(low(name), doc);
+        newAccts.push(doc);
+    });
+    const placeOf = (v) => (v === "wallet" || v === "bank" ? v : acctMap.has(String(v)) ? String(acctMap.get(String(v))) : "");
+
     let skippedBad = 0;
     const entryDocs = [];
     lists.entries.forEach((e) => {
@@ -141,6 +170,20 @@ const restore = asyncHandler(async (req, res) => {
             createdAt: asDate(e.createdAt),
             updatedAt: asDate(e.updatedAt),
         };
+        if (e.type === "transfer") {
+            doc.fromAccount = placeOf(e.fromAccount);
+            doc.toAccount = placeOf(e.toAccount);
+            if (!doc.fromAccount || !doc.toAccount || doc.fromAccount === doc.toAccount) {
+                skippedBad += 1;
+                return;
+            }
+        } else if (e.accountId) {
+            if (!acctMap.has(String(e.accountId))) {
+                skippedBad += 1;
+                return;
+            }
+            doc.accountId = acctMap.get(String(e.accountId));
+        }
         if (e.categoryId && catMap.has(String(e.categoryId))) doc.categoryId = catMap.get(String(e.categoryId));
         if (e.sourceId && srcMap.has(String(e.sourceId))) doc.sourceId = srcMap.get(String(e.sourceId));
         entryDocs.push(doc);
@@ -152,9 +195,9 @@ const restore = asyncHandler(async (req, res) => {
     if (merge && entryDocs.length) {
         const dates = entryDocs.map((d) => d.dateKey).sort();
         const existing = await Entry.find({ userId, deletedAt: null, dateKey: { $gte: dates[0], $lte: dates[dates.length - 1] } })
-            .select("type dateKey categoryId sourceId description amount person")
+            .select("type dateKey categoryId sourceId accountId fromAccount toAccount description amount person")
             .lean();
-        const keyOf = (d) => [d.type, d.dateKey, d.amount, low(d.description), String(d.categoryId || d.sourceId || ""), low(d.person)].join("|");
+        const keyOf = (d) => [d.type, d.dateKey, d.amount, low(d.description), String(d.categoryId || d.sourceId || ""), String(d.accountId || ""), String(d.fromAccount || ""), String(d.toAccount || ""), low(d.person)].join("|");
         const seen = {};
         existing.forEach((d) => {
             const k = keyOf(d);
@@ -209,10 +252,11 @@ const restore = asyncHandler(async (req, res) => {
         const opt = session ? { session } : {};
         if (!merge) {
             // one after another: a transaction must not run parallel operations
-            for (const Model of [Entry, MonthlyRecord, Category, IncomeSource, RecurringEntry, EntryHistory]) await Model.deleteMany({ userId }, opt);
+            for (const Model of [Entry, MonthlyRecord, Category, IncomeSource, Account, RecurringEntry, EntryHistory]) await Model.deleteMany({ userId }, opt);
         }
         if (newCats.length) await Category.insertMany(newCats, opt);
         if (newSrcs.length) await IncomeSource.insertMany(newSrcs, opt);
+        if (newAccts.length) await Account.insertMany(newAccts, opt);
         for (let i = 0; i < toInsert.length; i += 1000) await Entry.insertMany(toInsert.slice(i, i + 1000), opt);
         if (ruleDocs.length) await RecurringEntry.insertMany(ruleDocs, opt);
 
@@ -250,6 +294,7 @@ const restore = asyncHandler(async (req, res) => {
             mode,
             categories: newCats.length,
             incomeSources: newSrcs.length,
+            accounts: newAccts.length,
             entries: toInsert.length,
             skippedDuplicates: skippedDup,
             skippedInvalid: skippedBad,

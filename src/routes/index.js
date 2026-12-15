@@ -4,6 +4,7 @@ const authController = require("../controllers/authController");
 const settingsController = require("../controllers/settingsController");
 const categoryController = require("../controllers/categoryController");
 const sourceController = require("../controllers/sourceController");
+const accountController = require("../controllers/accountController");
 const entryController = require("../controllers/entryController");
 const reportController = require("../controllers/reportController");
 const monthController = require("../controllers/monthController");
@@ -34,6 +35,7 @@ const crudRoutes = (path, c) => {
 };
 crudRoutes("/categories", categoryController);
 crudRoutes("/income-sources", sourceController);
+crudRoutes("/accounts", accountController);
 
 router.get("/entries", entryController.list);
 router.get("/entries/suggestions", entryController.suggestions);

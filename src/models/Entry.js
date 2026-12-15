@@ -13,10 +13,15 @@ const entrySchema = new mongoose.Schema(
         //   repay_in  = someone paid me back             (wallet goes up)
         //   borrow    = I took money from someone        (wallet goes up)
         //   repay_out = I paid someone back              (wallet goes down)
-        type: { type: String, enum: ["expense", "income", "withdrawal", "deposit", "inflow", "lend", "repay_in", "borrow", "repay_out"], required: true },
+        type: { type: String, enum: ["expense", "income", "withdrawal", "deposit", "transfer", "inflow", "lend", "repay_in", "borrow", "repay_out"], required: true },
         dateKey: { type: String, required: true }, // "2026-11-25"
         categoryId: { type: mongoose.Schema.Types.ObjectId, ref: "Category" }, // expense
         sourceId: { type: mongoose.Schema.Types.ObjectId, ref: "IncomeSource" }, // income / inflow
+        // extra account (bKash, second bank ...): the money of this entry goes to / comes from it instead of the main Wallet / Bank
+        accountId: { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
+        // transfer = money moved between places: "wallet", "bank" or an Account id (never wallet <-> bank: use withdrawal / deposit)
+        fromAccount: { type: String, default: undefined },
+        toAccount: { type: String, default: undefined },
         person: { type: String, trim: true, default: "", maxlength: 80 }, // loans only
         description: { type: String, trim: true, default: "", maxlength: 200 },
         amount: { type: Number, required: true },
