@@ -1,6 +1,5 @@
 node_modules
 .env
 .vercel
-serviceAccountKey.json
-*.pem
 serviceAccount.json
+*.pem

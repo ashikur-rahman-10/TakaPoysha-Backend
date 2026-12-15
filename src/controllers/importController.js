@@ -30,10 +30,10 @@ const importData = asyncHandler(async (req, res) => {
     for (let i = 0; i < entries.length; i += 1) {
         const e = entries[i];
         const amount = Number(e.amount);
-        if (!["expense", "income", "withdrawal", "inflow", "lend", "repay_in", "borrow", "repay_out"].includes(e.type)) return res.status(400).json({ success: false, message: `Entry ${i + 1}: invalid type` });
+        if (!["expense", "income", "withdrawal", "deposit", "inflow", "lend", "repay_in", "borrow", "repay_out"].includes(e.type)) return res.status(400).json({ success: false, message: `Entry ${i + 1}: invalid type` });
         const isLoan = ["lend", "repay_in", "borrow", "repay_out"].includes(e.type);
         if (isLoan && !String(e.person || "").trim()) return res.status(400).json({ success: false, message: `Entry ${i + 1}: person required` });
-        const refField = e.type === "expense" ? "categoryId" : e.type === "withdrawal" || isLoan ? null : "sourceId";
+        const refField = e.type === "expense" ? "categoryId" : e.type === "withdrawal" || e.type === "deposit" || isLoan ? null : "sourceId";
         const ref = refField ? e[refField] : null;
         if (!isValidDateKey(e.dateKey)) return res.status(400).json({ success: false, message: `Entry ${i + 1}: invalid date` });
         if (!Number.isFinite(amount) || amount === 0) {

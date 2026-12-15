@@ -12,7 +12,7 @@ const { isValidDateKey } = require("../utils/helpers");
 const { ALLOWED: SETTINGS_KEYS } = require("./settingsController");
 
 const LIMITS = { entries: 15000, categories: 200, incomeSources: 200, monthlyRecords: 600, recurringEntries: 100 };
-const ENTRY_TYPES = ["expense", "income", "withdrawal", "inflow", "lend", "repay_in", "borrow", "repay_out"];
+const ENTRY_TYPES = ["expense", "income", "withdrawal", "deposit", "inflow", "lend", "repay_in", "borrow", "repay_out"];
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
 const bad = (res, message) => res.status(400).json({ success: false, message });
@@ -108,7 +108,7 @@ const restore = asyncHandler(async (req, res) => {
             name,
             names: { en: String(s.names?.en || "").slice(0, 60), bn: String(s.names?.bn || "").slice(0, 60) },
             kind,
-            receivedIn: kind === "inflow" || s.receivedIn === "wallet" ? "wallet" : "bank",
+            receivedIn: s.receivedIn === "bank" ? "bank" : s.receivedIn === "wallet" || kind === "inflow" ? "wallet" : "bank",
             color: String(s.color || "#7F7F7F").slice(0, 20),
             group: ["earned", "family", "savings", "loan", "other"].includes(s.group) ? s.group : "other",
             countsAsIncome: kind === "income",

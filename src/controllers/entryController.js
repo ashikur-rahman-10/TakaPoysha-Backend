@@ -9,10 +9,10 @@ const { isObjectId, isValidDateKey, escapeRegex } = require("../utils/helpers");
 const history = require("../utils/history");
 
 const LOAN_TYPES = ["lend", "repay_in", "borrow", "repay_out"];
-const TYPES = ["expense", "income", "withdrawal", "inflow", ...LOAN_TYPES];
+const TYPES = ["expense", "income", "withdrawal", "deposit", "inflow", ...LOAN_TYPES];
 // An entry may change its type inside its own group (money out of the wallet / money into the wallet).
 // Example: an "Other cash in" entry that was really a loan paid back becomes "repay_in".
-const OUT_GROUP = ["expense", "lend", "repay_out"];
+const OUT_GROUP = ["expense", "deposit", "lend", "repay_out"];
 const IN_GROUP = ["inflow", "withdrawal", "repay_in", "borrow"];
 
 const bad = (res, message, extra = {}) => res.status(400).json({ success: false, message, ...extra });

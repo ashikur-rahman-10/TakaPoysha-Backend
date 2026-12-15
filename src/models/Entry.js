@@ -5,6 +5,7 @@ const entrySchema = new mongoose.Schema(
         userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
         // expense    = money spent from the wallet
         // income     = salary / bonus / incentive / other income
+        // deposit = money put from the wallet into the bank (a transfer, NOT income)
         // withdrawal = money taken from the bank into the wallet (a transfer, NOT income)
         // inflow     = other cash in (family support, loan, savings): not income
         // Loans (never income, never an expense), always with a person:
@@ -12,7 +13,7 @@ const entrySchema = new mongoose.Schema(
         //   repay_in  = someone paid me back             (wallet goes up)
         //   borrow    = I took money from someone        (wallet goes up)
         //   repay_out = I paid someone back              (wallet goes down)
-        type: { type: String, enum: ["expense", "income", "withdrawal", "inflow", "lend", "repay_in", "borrow", "repay_out"], required: true },
+        type: { type: String, enum: ["expense", "income", "withdrawal", "deposit", "inflow", "lend", "repay_in", "borrow", "repay_out"], required: true },
         dateKey: { type: String, required: true }, // "2026-11-25"
         categoryId: { type: mongoose.Schema.Types.ObjectId, ref: "Category" }, // expense
         sourceId: { type: mongoose.Schema.Types.ObjectId, ref: "IncomeSource" }, // income / inflow

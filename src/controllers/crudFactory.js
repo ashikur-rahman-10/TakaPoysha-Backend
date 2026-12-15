@@ -13,7 +13,7 @@ const normalizeNames = (body) => {
     } else if (body.name !== undefined) {
         body.name = String(body.name).trim();
     }
-    if (body.kind === "inflow") body.receivedIn = "wallet"; // other cash in always lands in the wallet
+    if (body.receivedIn !== undefined && body.receivedIn !== "bank" && body.receivedIn !== "wallet") body.receivedIn = "wallet";
 };
 
 const makeCrud = ({ Model, refField, allowed, label }) => {
