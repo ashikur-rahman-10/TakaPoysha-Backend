@@ -131,7 +131,7 @@ const openingBefore = async (userId, settings, srcById, monthKey, from, to) => {
     const dateFilter = openDate ? { $gte: openDate, $lt: from } : { $lt: from };
     const rows = await Entry.aggregate([
         { $match: { userId, deletedAt: null, dateKey: dateFilter } },
-        { $group: { _id: { type: "$type", sourceId: "$sourceId", accountId: "$accountId", from: "$fromAccount", to: "$toAccount" }, total: { $sum: "$amount" } } },
+        { $group: { _id: { type: "$type", sourceId: "$sourceId", accountId: "$accountId", fromBank: "$fromBank", from: "$fromAccount", to: "$toAccount" }, total: { $sum: "$amount" } } },
     ]);
     let wallet = baseWallet;
     let bank = baseBank;
@@ -144,7 +144,10 @@ const openingBefore = async (userId, settings, srcById, monthKey, from, to) => {
             if (r._id.to === "bank") bank += t;
         } else if (r._id.accountId) {
             // belongs to an extra account: not part of the main Wallet / Bank
-        } else if (r._id.type === "expense") wallet -= t;
+        } else if (r._id.type === "expense") {
+            if (r._id.fromBank) bank -= t;
+            else wallet -= t;
+        }
         else if (r._id.type === "withdrawal") {
             bank -= t;
             wallet += t;
@@ -254,6 +257,8 @@ const getMonthReport = async (userId, monthKey) => {
     const placeDelta = (place) => sum(transfers, (e) => (e.toAccount === place ? e.amount : 0) - (e.fromAccount === place ? e.amount : 0));
     const walletTransfer = placeDelta("wallet");
     const bankTransfer = placeDelta("bank");
+    const expenseBank = sum(mainOf(expenses).filter((e) => e.fromBank), (e) => e.amount);
+    const expenseMain = sum(mainOf(expenses), (e) => e.amount) - expenseBank; // paid in cash from the wallet
     const bank = {
         opening: opening.bank,
         income: incomeToBank,
@@ -261,13 +266,13 @@ const getMonthReport = async (userId, monthKey) => {
         deposits: depositTotal,
         withdrawals: withdrawalTotal,
         transfers: bankTransfer,
+        expense: expenseBank,
         adjustment: bankAdjustment.amount || 0,
-        closing: opening.bank + incomeToBank + inflowToBank + depositTotal - withdrawalTotal + bankTransfer + (bankAdjustment.amount || 0),
+        closing: opening.bank + incomeToBank + inflowToBank + depositTotal - withdrawalTotal - expenseBank + bankTransfer + (bankAdjustment.amount || 0),
     };
     const loanMain = (t) => sum(mainOf(of(t)), (e) => e.amount);
     const loanIn = loanMain("repay_in") + loanMain("borrow"); // loan money that came into the wallet
     const loanOut = loanMain("lend") + loanMain("repay_out"); // loan money that left the wallet
-    const expenseMain = sum(mainOf(expenses), (e) => e.amount);
     const wallet = {
         opening: opening.wallet,
         withdrawals: withdrawalTotal,
@@ -282,7 +287,7 @@ const getMonthReport = async (userId, monthKey) => {
         closing: opening.wallet + withdrawalTotal + inflowToWallet + incomeToWallet + loanIn - loanOut + adjustment.amount - depositTotal - expenseMain + walletTransfer,
     };
     const net = incomeTotal - expenseTotal; // surplus / deficit
-    const saved = incomeToBank - withdrawalTotal; // what stayed in the bank this month (income - withdrawals; the bank adjustment is not savings)
+    const saved = incomeToBank - withdrawalTotal - expenseBank; // what stayed in the bank this month (income - withdrawals - bank expenses; the bank adjustment is not savings)
     const position = loanPositions(await loanRows(userId, to), [monthKey])[monthKey];
 
     // ---- extra accounts
@@ -334,7 +339,7 @@ const getMonthReport = async (userId, monthKey) => {
         daily.push({ dateKey: key, day: d, total: dayTotals[key] || 0, focus: dayFocus[key] || 0 });
     }
 
-    const slim = (e) => ({ _id: e._id, type: e.type, dateKey: e.dateKey, categoryId: e.categoryId, sourceId: e.sourceId, accountId: e.accountId || null, person: e.person, description: e.description, amount: e.amount, note: e.note, tags: e.tags || [], paymentMethod: e.paymentMethod || "", recurringId: e.recurringId || null });
+    const slim = (e) => ({ _id: e._id, type: e.type, dateKey: e.dateKey, categoryId: e.categoryId, sourceId: e.sourceId, accountId: e.accountId || null, fromBank: !!e.fromBank, person: e.person, description: e.description, amount: e.amount, note: e.note, tags: e.tags || [], paymentMethod: e.paymentMethod || "", recurringId: e.recurringId || null });
 
     return {
         monthKey,
@@ -409,7 +414,7 @@ const getRangeReport = async (userId, fromMonth, toMonth) => {
             { $match: { userId, deletedAt: null, dateKey: { $gte: first.from, $lte: last.to } } },
             {
                 $group: {
-                    _id: { m: { $substrBytes: ["$dateKey", 0, 7] }, type: "$type", categoryId: "$categoryId", sourceId: "$sourceId", accountId: "$accountId", from: "$fromAccount", to: "$toAccount" },
+                    _id: { m: { $substrBytes: ["$dateKey", 0, 7] }, type: "$type", categoryId: "$categoryId", sourceId: "$sourceId", accountId: "$accountId", fromBank: "$fromBank", from: "$fromAccount", to: "$toAccount" },
                     total: { $sum: "$amount" },
                     count: { $sum: 1 },
                 },
@@ -436,6 +441,7 @@ const getRangeReport = async (userId, fromMonth, toMonth) => {
         inflowAcct: 0,
         incomeAcct: 0,
         expenseAcct: 0,
+        expenseBank: 0,
         loanInAcct: 0,
         loanOutAcct: 0,
         tWallet: 0,
@@ -481,6 +487,7 @@ const getRangeReport = async (userId, fromMonth, toMonth) => {
         if (type === "transfer") return;
         if (type === "expense") {
             if (acctId) mo.expenseAcct += r.total;
+            else if (r._id.fromBank) mo.expenseBank += r.total;
             const key = r._id.categoryId ? String(r._id.categoryId) : "";
             mo.expense += r.total;
             mo.expenseCount += r.count;
@@ -553,9 +560,9 @@ const getRangeReport = async (userId, fromMonth, toMonth) => {
         const loanInMain = mo.loanIn - mo.loanInAcct;
         const loanOutMain = mo.loanOut - mo.loanOutAcct;
         mo.walletIn = mo.withdrawals + (mo.inflow - mo.inflowToBank - mo.inflowAcct) + mo.incomeToWallet + loanInMain; // all cash that came into the wallet
-        mo.walletClosing = walletCarry + mo.walletIn + adjustment - (mo.expense - mo.expenseAcct) - loanOutMain - mo.deposits + mo.tWallet;
+        mo.walletClosing = walletCarry + mo.walletIn + adjustment - (mo.expense - mo.expenseAcct - mo.expenseBank) - loanOutMain - mo.deposits + mo.tWallet;
         mo.bankAdjustment = rec?.bankAdjustment?.amount || 0;
-        mo.bankClosing = bankCarry + mo.incomeToBank + mo.inflowToBank + mo.deposits - mo.withdrawals + mo.tBank + mo.bankAdjustment;
+        mo.bankClosing = bankCarry + mo.incomeToBank + mo.inflowToBank + mo.deposits - mo.withdrawals - mo.expenseBank + mo.tBank + mo.bankAdjustment;
         mo.accountsClosing = 0;
         Object.keys(acctCarry).forEach((id) => {
             acctCarry[id] += acctMonths[id] ? acctMonths[id][mi] : 0;
@@ -564,7 +571,7 @@ const getRangeReport = async (userId, fromMonth, toMonth) => {
         });
         mo.totalMoney = mo.walletClosing + mo.bankClosing + mo.accountsClosing;
         mo.net = mo.income - mo.expense;
-        mo.saved = mo.incomeToBank - mo.withdrawals; // what stayed in the bank this month
+        mo.saved = mo.incomeToBank - mo.withdrawals - mo.expenseBank; // what stayed in the bank this month
         mo.savingsRate = mo.income ? mo.saved / mo.income : 0;
         mo.receivable = positions[mo.monthKey].receivable;
         mo.payable = positions[mo.monthKey].payable;

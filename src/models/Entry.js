@@ -19,6 +19,8 @@ const entrySchema = new mongoose.Schema(
         sourceId: { type: mongoose.Schema.Types.ObjectId, ref: "IncomeSource" }, // income / inflow
         // extra account (bKash, second bank ...): the money of this entry goes to / comes from it instead of the main Wallet / Bank
         accountId: { type: mongoose.Schema.Types.ObjectId, ref: "Account" },
+        // expense paid straight from the main bank (card, online payment): the bank goes down, not the wallet
+        fromBank: { type: Boolean, default: undefined },
         // transfer = money moved between places: "wallet", "bank" or an Account id (never wallet <-> bank: use withdrawal / deposit)
         fromAccount: { type: String, default: undefined },
         toAccount: { type: String, default: undefined },

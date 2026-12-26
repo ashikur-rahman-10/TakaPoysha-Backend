@@ -167,6 +167,7 @@ const bulkCreate = asyncHandler(async (req, res) => {
             const acc = checkAccount(row.accountId, owned);
             if (!acc.ok) errors.push({ row: i, field: "accountId", message: "Account not found" });
             else if (acc.value) doc.accountId = acc.value;
+            if (type === "expense" && !doc.accountId && row.fromBank === true) doc.fromBank = true;
         }
         if (isLoan(type)) doc.person = cleanPerson(row.person);
         return doc;
@@ -244,6 +245,9 @@ const update = asyncHandler(async (req, res) => {
         if (!acc.ok) return bad(res, "Account not found");
         entry.accountId = acc.value;
     }
+    // only an expense of the main money can be paid from the bank
+    if (type !== "expense" || entry.accountId) entry.fromBank = undefined;
+    else if (body.fromBank !== undefined) entry.fromBank = body.fromBank === true ? true : undefined;
     if (body.description !== undefined) entry.description = String(body.description).trim().slice(0, 200);
     if (body.note !== undefined) entry.note = String(body.note).trim().slice(0, 500);
     if (body.tags !== undefined) entry.tags = cleanTags(body.tags);

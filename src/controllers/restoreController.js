@@ -198,6 +198,7 @@ const restore = asyncHandler(async (req, res) => {
             }
             doc.accountId = acctMap.get(String(e.accountId));
         }
+        if (e.type === "expense" && !doc.accountId && e.fromBank === true) doc.fromBank = true;
         if (e.categoryId && catMap.has(String(e.categoryId))) doc.categoryId = catMap.get(String(e.categoryId));
         if (e.sourceId && srcMap.has(String(e.sourceId))) doc.sourceId = srcMap.get(String(e.sourceId));
         entryDocs.push(doc);
@@ -209,9 +210,9 @@ const restore = asyncHandler(async (req, res) => {
     if (merge && entryDocs.length) {
         const dates = entryDocs.map((d) => d.dateKey).sort();
         const existing = await Entry.find({ userId, deletedAt: null, dateKey: { $gte: dates[0], $lte: dates[dates.length - 1] } })
-            .select("type dateKey categoryId sourceId accountId fromAccount toAccount description amount person")
+            .select("type dateKey categoryId sourceId accountId fromBank fromAccount toAccount description amount person")
             .lean();
-        const keyOf = (d) => [d.type, d.dateKey, d.amount, low(d.description), String(d.categoryId || d.sourceId || ""), String(d.accountId || ""), String(d.fromAccount || ""), String(d.toAccount || ""), low(d.person)].join("|");
+        const keyOf = (d) => [d.type, d.dateKey, d.amount, low(d.description), String(d.categoryId || d.sourceId || ""), String(d.accountId || ""), d.fromBank ? "bank" : "", String(d.fromAccount || ""), String(d.toAccount || ""), low(d.person)].join("|");
         const seen = {};
         existing.forEach((d) => {
             const k = keyOf(d);
