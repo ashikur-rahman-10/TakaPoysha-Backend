@@ -8,6 +8,9 @@ const asyncHandler = require("../utils/asyncHandler");
 const EntryHistory = require("../models/EntryHistory");
 const { isObjectId, isValidDateKey, escapeRegex } = require("../utils/helpers");
 const history = require("../utils/history");
+const atomic = require("../utils/atomic");
+const User = require("../models/User");
+const family = require("../utils/family");
 
 const LOAN_TYPES = ["lend", "repay_in", "borrow", "repay_out"];
 const TYPES = ["expense", "income", "withdrawal", "deposit", "transfer", "inflow", ...LOAN_TYPES];
@@ -42,7 +45,7 @@ const isPlace = (v) => v === "wallet" || v === "bank";
 const ownedAccounts = async (userId, ids) => {
     const unique = [...new Set(ids.filter((id) => isObjectId(String(id))).map(String))];
     if (!unique.length) return new Set();
-    const found = await Account.find({ _id: { $in: unique }, userId }).select("_id").lean();
+    const found = await Account.find({ _id: { $in: unique }, userId, kind: { $ne: "family" } }).select("_id").lean();
     return new Set(found.map((f) => String(f._id)));
 };
 // "" / undefined -> no account (main wallet / bank). Returns { ok, value }.
@@ -175,7 +178,29 @@ const bulkCreate = asyncHandler(async (req, res) => {
 
     if (errors.length) return bad(res, `Row ${errors[0].row + 1}: ${errors[0].message}`, { errors });
 
-    const created = await Entry.insertMany(docs);
+    // expenses paid with a family member's money: the member gets the same expense
+    const mirrors = [];
+    const used = {};
+    for (let i = 0; i < docs.length; i += 1) {
+        const linkId = type === "expense" ? rows[i].familyLinkId : null;
+        if (!linkId) continue;
+        const found = await family.myLink(linkId, req.user._id);
+        if (!found) return bad(res, "Family member not found");
+        const left = await family.remaining(found.link._id, found.otherId);
+        used[linkId] = family.round((used[linkId] || 0) + docs[i].amount);
+        if (docs[i].amount < 0 || used[linkId] > left) return bad(res, `Only ${left} of this family money is left`);
+        Object.assign(docs[i], { familyLinkId: found.link._id, familyKind: "spend", familyGroup: String(family.newId()), familyOwnerId: found.otherId });
+        delete docs[i].accountId;
+        delete docs[i].fromBank;
+        mirrors.push(await family.mirrorOfSpend(found.link, docs[i], req.user));
+    }
+
+    const created = await atomic(async (session) => {
+        const opt = session ? { session } : {};
+        const mine = await Entry.insertMany(docs, opt);
+        if (mirrors.length) await Entry.insertMany(mirrors, opt);
+        return mine;
+    });
     await history.log(created.map((e) => ({ userId: req.user._id, entryId: e._id, action: "create", summary: history.describe(e) })));
     res.status(201).json({ success: true, data: { count: created.length, items: created } });
 });
@@ -188,6 +213,22 @@ const update = asyncHandler(async (req, res) => {
     if (!entry) return res.status(404).json({ success: false, message: "Entry not found" });
 
     const body = req.body || {};
+    const spender = entry.familyKind === "spend" && String(entry.familyOwnerId) !== String(req.user._id);
+    if (entry.familyKind) {
+        if (entry.familyKind !== "spend") return bad(res, "Change this from the Family page");
+        const changed = (key, value) => body[key] !== undefined && String(body[key]) !== String(value ?? "");
+        if (changed("type", entry.type)) return bad(res, "The type of a family expense cannot be changed");
+        if (!spender && (changed("amount", entry.amount) || changed("dateKey", entry.dateKey) || changed("description", entry.description))) {
+            return bad(res, "Only your family member can change this expense. You can change its category and note.");
+        }
+        if (spender && body.amount !== undefined) {
+            const left = await family.remaining(entry.familyLinkId, entry.familyOwnerId);
+            const next = parseAmount(body.amount);
+            if (next < 0 || next > family.round(left + entry.amount)) return bad(res, `Only ${family.round(left + entry.amount)} of this family money is left`);
+        }
+        delete body.accountId;
+        delete body.fromBank;
+    }
     const before = history.snapshot(entry);
     const oldType = entry.type;
     let type = oldType;
@@ -254,6 +295,13 @@ const update = asyncHandler(async (req, res) => {
     if (body.paymentMethod !== undefined) entry.paymentMethod = cleanPayment(body.paymentMethod);
 
     await entry.save();
+    if (spender) {
+        const holder = await User.findById(req.user._id).lean();
+        await Entry.updateOne(
+            { userId: entry.familyOwnerId, familyGroup: entry.familyGroup },
+            { $set: { amount: entry.amount, dateKey: entry.dateKey, description: `${entry.description ? `${entry.description} ` : ""}(via ${family.personName(holder)})`.slice(0, 200) } }
+        );
+    }
     const changes = history.diff(before, history.snapshot(entry));
     if (changes.length) await history.log({ userId: req.user._id, entryId: entry._id, action: "update", changes });
     res.json({ success: true, data: entry });
@@ -262,6 +310,13 @@ const update = asyncHandler(async (req, res) => {
 // DELETE /api/entries/:id (soft delete -> Trash)
 const remove = asyncHandler(async (req, res) => {
     if (!isObjectId(req.params.id)) return bad(res, "Invalid id");
+    const current = await Entry.findOne({ _id: req.params.id, userId: req.user._id, deletedAt: null }).lean();
+    if (current?.familyKind) {
+        if (current.familyKind !== "spend") return bad(res, "Delete this from the Family page");
+        if (String(current.familyOwnerId) === String(req.user._id)) return bad(res, "Only your family member can delete this expense");
+        await Entry.updateMany({ familyGroup: current.familyGroup, familyLinkId: current.familyLinkId }, { $set: { deletedAt: new Date() } });
+        return res.json({ success: true, data: { deleted: true } });
+    }
     const entry = await Entry.findOneAndUpdate(
         { _id: req.params.id, userId: req.user._id, deletedAt: null },
         { $set: { deletedAt: new Date() } },
@@ -275,6 +330,14 @@ const remove = asyncHandler(async (req, res) => {
 // POST /api/entries/:id/restore
 const restore = asyncHandler(async (req, res) => {
     if (!isObjectId(req.params.id)) return bad(res, "Invalid id");
+    const current = await Entry.findOne({ _id: req.params.id, userId: req.user._id, deletedAt: { $ne: null } }).lean();
+    if (current?.familyKind) {
+        if (current.familyKind !== "spend" || String(current.familyOwnerId) === String(req.user._id)) return bad(res, "This entry cannot be restored");
+        const left = await family.remaining(current.familyLinkId, current.familyOwnerId);
+        if (current.amount > left) return bad(res, `Only ${left} of this family money is left`);
+        await Entry.updateMany({ familyGroup: current.familyGroup, familyLinkId: current.familyLinkId }, { $set: { deletedAt: null } });
+        return res.json({ success: true, data: current });
+    }
     const entry = await Entry.findOneAndUpdate(
         { _id: req.params.id, userId: req.user._id, deletedAt: { $ne: null } },
         { $set: { deletedAt: null } },
@@ -325,7 +388,7 @@ const bulkUpdate = asyncHandler(async (req, res) => {
     if (!list.length) return bad(res, "Select at least one entry");
     if (list.length > 500) return bad(res, "Too many entries (max 500)");
     const userId = req.user._id;
-    const base = { _id: { $in: list }, userId };
+    const base = { _id: { $in: list }, userId, familyKind: { $exists: false } }; // family entries are changed one by one
     let result;
     let changed = [];
 

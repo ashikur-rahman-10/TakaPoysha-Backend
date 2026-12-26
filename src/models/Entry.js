@@ -24,6 +24,11 @@ const entrySchema = new mongoose.Schema(
         // transfer = money moved between places: "wallet", "bank" or an Account id (never wallet <-> bank: use withdrawal / deposit)
         fromAccount: { type: String, default: undefined },
         toAccount: { type: String, default: undefined },
+        // money shared with a family member (see utils/family.js)
+        familyLinkId: { type: mongoose.Schema.Types.ObjectId, ref: "FamilyLink" },
+        familyKind: { type: String, enum: ["give", "spend", "return"] },
+        familyGroup: { type: String },
+        familyOwnerId: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
         person: { type: String, trim: true, default: "", maxlength: 80 }, // loans only
         description: { type: String, trim: true, default: "", maxlength: 200 },
         amount: { type: Number, required: true },
@@ -37,6 +42,7 @@ const entrySchema = new mongoose.Schema(
 );
 
 entrySchema.index({ userId: 1, dateKey: 1 });
+entrySchema.index({ familyGroup: 1 }, { sparse: true });
 entrySchema.index({ userId: 1, categoryId: 1 });
 entrySchema.index({ userId: 1, sourceId: 1 });
 entrySchema.index({ userId: 1, type: 1, dateKey: 1 });

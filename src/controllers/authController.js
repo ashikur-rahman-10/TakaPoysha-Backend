@@ -10,6 +10,7 @@ const DashboardLayout = require("../models/DashboardLayout");
 const User = require("../models/User");
 const admin = require("../config/firebase");
 const asyncHandler = require("../utils/asyncHandler");
+const FamilyLink = require("../models/FamilyLink");
 const migrateUser = require("../utils/migrate");
 const { runRecurring } = require("../utils/recurring");
 
@@ -37,6 +38,7 @@ const deleteAccount = asyncHandler(async (req, res) => {
     for (const Model of [Entry, Category, IncomeSource, Account, MonthlyRecord, RecurringEntry, EntryHistory, DashboardLayout, Settings]) {
         await Model.deleteMany({ userId });
     }
+    await FamilyLink.updateMany({ $or: [{ fromUser: userId }, { toUser: userId }] }, { $set: { status: "ended" } });
     await User.deleteOne({ _id: userId });
 
     let authDeleted = true;

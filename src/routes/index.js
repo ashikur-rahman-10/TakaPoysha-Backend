@@ -14,12 +14,22 @@ const loanController = require("../controllers/loanController");
 const recurringController = require("../controllers/recurringController");
 const restoreController = require("../controllers/restoreController");
 
+const familyController = require("../controllers/familyController");
+
 const router = express.Router();
 
 router.use(auth); // every route below needs a valid Firebase login
 
 router.post("/auth/sync", authController.sync);
 router.delete("/auth/account", authController.deleteAccount);
+
+router.get("/family", familyController.overview);
+router.post("/family/invite", familyController.invite);
+router.delete("/family/actions/:group", familyController.undo);
+router.post("/family/:id/accept", familyController.accept);
+router.post("/family/:id/give", familyController.give);
+router.post("/family/:id/return", familyController.giveBack);
+router.delete("/family/:id", familyController.end);
 
 router.get("/settings", settingsController.getSettings);
 router.put("/settings", settingsController.updateSettings);

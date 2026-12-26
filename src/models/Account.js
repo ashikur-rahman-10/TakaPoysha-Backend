@@ -11,7 +11,7 @@ const accountSchema = new mongoose.Schema(
             en: { type: String, trim: true, default: "", maxlength: 60 },
             bn: { type: String, trim: true, default: "", maxlength: 60 },
         },
-        kind: { type: String, enum: ["mobile", "bank", "cash", "card", "other"], default: "mobile" },
+        kind: { type: String, enum: ["mobile", "bank", "cash", "card", "other", "family"], default: "mobile" },
         color: { type: String, default: "#7F7F7F" },
         openingBalance: { type: Number, default: 0 }, // balance before the first entry of this account
         order: { type: Number, default: 0 },

@@ -17,6 +17,7 @@ const remove = asyncHandler(async (req, res) => {
     if (!isObjectId(id)) return res.status(400).json({ success: false, message: "Invalid id" });
     const item = await Account.findOne({ _id: id, userId: req.user._id });
     if (!item) return res.status(404).json({ success: false, message: "Account not found" });
+    if (item.kind === "family") return res.status(400).json({ success: false, message: "This account belongs to a family member" });
     const used = await Entry.countDocuments({ userId: req.user._id, $or: [{ accountId: id }, { fromAccount: id }, { toAccount: id }] });
     if (used === 0) {
         await item.deleteOne();
@@ -30,4 +31,10 @@ const remove = asyncHandler(async (req, res) => {
 // Merging would break transfers, so it is not offered for accounts
 const merge = (req, res) => res.status(400).json({ success: false, message: "Accounts cannot be merged" });
 
-module.exports = { ...crud, remove, merge };
+// "family" accounts are made by the family page only
+const guardKind = (handler) => (req, res, next) => {
+    if (req.body?.kind === "family") delete req.body.kind;
+    return handler(req, res, next);
+};
+
+module.exports = { ...crud, create: guardKind(crud.create), update: guardKind(crud.update), remove, merge };
