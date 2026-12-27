@@ -685,4 +685,30 @@ const getStatement = async (userId, fromMonth, toMonth, kind, categoryId) => {
     return { kind, fromMonth: keys[0], toMonth: keys[keys.length - 1], keys, total: sum(out, (m) => m.total), count: sum(out, (m) => m.count), months: out };
 };
 
-module.exports = { getMonthReport, getRangeReport, getStatement };
+// Month-wise statement of one extra account (bKash, family money ...): every entry that moved it, signed, with the balance
+const getAccountStatement = async (userId, fromMonth, toMonth, account) => {
+    const keys = monthKeysBetween(fromMonth, toMonth);
+    if (keys.length === 0) return null;
+    const id = String(account._id);
+    const from = monthBounds(keys[0]).from;
+    const to = monthBounds(keys[keys.length - 1]).to;
+    const entries = await Entry.find({ userId, deletedAt: null, dateKey: { $gte: from, $lte: to }, $or: [{ accountId: account._id }, { fromAccount: id }, { toAccount: id }] })
+        .sort({ dateKey: 1, createdAt: 1 })
+        .lean();
+
+    let balance = (await accountBalancesBefore(userId, [account], from))[id];
+    const months = keys.map((monthKey) => {
+        const items = entries
+            .filter((e) => e.dateKey.startsWith(monthKey))
+            .map((e) => {
+                const signed = e.type === "transfer" ? (e.toAccount === id ? e.amount : -e.amount) : OUT_TYPES.includes(e.type) ? -e.amount : e.amount;
+                return { _id: e._id, type: e.type, categoryId: e.categoryId, dateKey: e.dateKey, description: e.description, signed };
+            });
+        const opening = balance;
+        balance = Math.round((opening + sum(items, (x) => x.signed)) * 100) / 100;
+        return { monthKey, opening, closing: balance, items };
+    });
+    return { kind: "account", fromMonth: keys[0], toMonth: keys[keys.length - 1], keys, closing: balance, months };
+};
+
+module.exports = { getMonthReport, getRangeReport, getStatement, getAccountStatement };

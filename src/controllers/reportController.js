@@ -1,5 +1,6 @@
+const Account = require("../models/Account");
 const asyncHandler = require("../utils/asyncHandler");
-const { getMonthReport, getRangeReport, getStatement } = require("../services/reportService");
+const { getMonthReport, getRangeReport, getStatement, getAccountStatement } = require("../services/reportService");
 const { isObjectId } = require("../utils/helpers");
 const { runRecurring } = require("../utils/recurring");
 
@@ -41,6 +42,11 @@ const statement = asyncHandler(async (req, res) => {
     const { fromMonth, toMonth, kind, categoryId } = req.query;
     if (!MONTH_RE.test(fromMonth || "") || !MONTH_RE.test(toMonth || "") || fromMonth > toMonth) {
         return res.status(400).json({ success: false, message: "fromMonth and toMonth must look like 2026-01" });
+    }
+    if (kind === "account") {
+        const account = isObjectId(req.query.accountId) ? await Account.findOne({ _id: req.query.accountId, userId: req.user._id }).lean() : null;
+        if (!account) return res.status(404).json({ success: false, message: "Account not found" });
+        return res.json({ success: true, data: await getAccountStatement(req.user._id, fromMonth, toMonth, account) });
     }
     if (!["income", "inflow", "withdrawal", "expense", "focus", "loan"].includes(kind)) {
         return res.status(400).json({ success: false, message: "Invalid kind" });
