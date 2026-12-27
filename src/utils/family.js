@@ -30,10 +30,16 @@ const myLink = async (linkId, userId) => {
 };
 
 // money of `ownerId` that the other side of the link still holds
-const remaining = async (linkId, ownerId) => {
+const totals = async (linkId, ownerId) => {
     const rows = await Entry.find({ userId: ownerId, familyLinkId: linkId, familyOwnerId: ownerId, deletedAt: null }).select("familyKind amount").lean();
-    return round(rows.reduce((sum, e) => sum + (e.familyKind === "give" ? e.amount : -e.amount), 0));
+    const sum = (kind) => round(rows.reduce((total, e) => total + (e.familyKind === kind ? e.amount : 0), 0));
+    const given = sum("give");
+    const spent = sum("spend");
+    const returned = sum("return");
+    return { given, spent, returned, left: round(given - spent - returned) };
 };
+
+const remaining = async (linkId, ownerId) => (await totals(linkId, ownerId)).left;
 
 const uniqueName = async (Model, userId, base) => {
     let name = base.slice(0, 60);
@@ -93,4 +99,4 @@ const mirrorOfSpend = async (link, spend, holder) => ({
     familyOwnerId: spend.familyOwnerId,
 });
 
-module.exports = { same, round, newId, personName, myLink, remaining, holderAccount, ownerSource, ownerCategory, mirrorOfSpend };
+module.exports = { same, round, newId, personName, myLink, remaining, totals, holderAccount, ownerSource, ownerCategory, mirrorOfSpend };

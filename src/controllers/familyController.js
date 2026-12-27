@@ -5,7 +5,7 @@ const User = require("../models/User");
 const asyncHandler = require("../utils/asyncHandler");
 const atomic = require("../utils/atomic");
 const { isObjectId, isValidDateKey } = require("../utils/helpers");
-const { same, round, newId, personName, myLink, remaining, holderAccount, ownerSource } = require("../utils/family");
+const { same, round, newId, personName, myLink, remaining, totals, holderAccount, ownerSource } = require("../utils/family");
 
 const bad = (res, message) => res.status(400).json({ success: false, message });
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -29,11 +29,23 @@ const overview = asyncHandler(async (req, res) => {
         }
         const other = await User.findById(same(link.fromUser, me) ? link.toUser : link.fromUser).lean();
         const otherId = same(link.fromUser, me) ? link.toUser : link.fromUser;
+        const [myMoney, theirMoney, rows] = await Promise.all([
+            totals(link._id, me),
+            totals(link._id, otherId),
+            // my copy of every give, spend and return: of my money and of their money
+            Entry.find({ userId: me, familyLinkId: link._id, familyKind: { $in: ["give", "spend", "return"] }, deletedAt: null }).sort({ dateKey: -1, createdAt: -1 }).lean(),
+        ]);
+        const entriesOf = (mine) =>
+            rows
+                .filter((e) => same(e.familyOwnerId, me) === mine)
+                .map((e) => ({ id: e._id, kind: e.familyKind, dateKey: e.dateKey, amount: Math.abs(e.amount), categoryId: e.categoryId, description: e.description }));
         members.push({
             id: link._id,
             ...person(other),
-            myMoneyWithThem: await remaining(link._id, me),
-            theirMoneyWithMe: await remaining(link._id, otherId),
+            myMoneyWithThem: myMoney.left,
+            theirMoneyWithMe: theirMoney.left,
+            mine: { ...myMoney, entries: entriesOf(true) },
+            theirs: { ...theirMoney, entries: entriesOf(false) },
         });
     }
 
