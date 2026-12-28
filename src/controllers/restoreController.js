@@ -8,6 +8,7 @@ const Settings = require("../models/Settings");
 const RecurringEntry = require("../models/RecurringEntry");
 const EntryHistory = require("../models/EntryHistory");
 const DashboardLayout = require("../models/DashboardLayout");
+const FamilyLink = require("../models/FamilyLink");
 const asyncHandler = require("../utils/asyncHandler");
 const { isValidDateKey } = require("../utils/helpers");
 const { ALLOWED: SETTINGS_KEYS } = require("./settingsController");
@@ -42,16 +43,23 @@ const atomic = async (fn) => {
     }
 };
 
-// POST /api/restore  { mode: "replace" | "merge", backup: <the JSON file from Download backup> }
-//   replace: deletes this account's entries, categories, sources, month records and recurring rules, then loads the backup.
-//   merge:   keeps what is here. Categories / sources are matched by name, duplicate entries are skipped.
-//            If this account has no entries yet (fresh sign-up), merge is a normal restore: the backup's settings, month
-//            records, recurring rules and each source's "received in" come with it, or the balances would not match.
+// POST /api/restore  { mode, settings, backup: <the JSON file from Download backup> }
+//   replace:       (full backup only) deletes this account's data, then loads the backup, settings included.
+//   replacePeriod: (month / year / date backup only) replaces the entries and month records of that period, nothing else.
+//                  A separate name, so a server that does not know periods refuses it instead of wiping everything.
+//   merge:         keeps what is here. Categories / sources are matched by name, duplicate entries are skipped.
+//   settings: true also brings back the settings, dashboard layout, recurring rules and the details of categories,
+//             sources and accounts (colour, budget, opening balance ...). A full replace and a fresh account always do.
+// Family money entries are shared with another account, so no restore deletes them.
 // Every id inside the backup is replaced by a new one, so a backup can never touch another account.
 const restore = asyncHandler(async (req, res) => {
-    const { mode, backup } = req.body || {};
-    if (!["replace", "merge"].includes(mode)) return bad(res, 'mode must be "replace" or "merge"');
+    const { mode, backup, settings: withSettings } = req.body || {};
+    if (!["replace", "replacePeriod", "merge"].includes(mode)) return bad(res, 'mode must be "replace", "replacePeriod" or "merge"');
     if (!backup || backup.app !== "TakaPoysha") return bad(res, "This is not a TakaPoysha backup file");
+    const range = backup.range;
+    if (range !== undefined && !(isValidDateKey(range?.from) && isValidDateKey(range?.to) && range.from <= range.to)) return bad(res, "Backup problem: bad date range");
+    if (mode === "replace" && range) return bad(res, "This backup holds one period only, it cannot replace everything");
+    if (mode === "replacePeriod" && !range) return bad(res, "This is a full backup, it has no period");
 
     const lists = {};
     for (const key of Object.keys(LIMITS)) {
@@ -61,15 +69,32 @@ const restore = asyncHandler(async (req, res) => {
         lists[key] = list;
     }
     if (mode === "replace" && lists.entries.length === 0 && lists.categories.length === 0) return bad(res, "The backup is empty");
+    if (mode === "replacePeriod" && lists.entries.length === 0) return bad(res, "This backup has no entries, so nothing would be left in that period");
 
     const userId = req.user._id;
-    const merge = mode === "merge";
-    const fresh = merge && (await Entry.countDocuments({ userId })) === 0;
-    const applySettings = !merge || fresh; // settings, month records, recurring rules, dashboard layout
+    const wipe = mode === "replace";
+    const fresh = !wipe && (await Entry.countDocuments({ userId })) === 0;
+    const applySettings = wipe || fresh || withSettings === true; // settings, recurring rules, dashboard layout
+    const overwriteMonths = mode !== "merge" || fresh;
+
+    // what a full replace keeps: family money entries and everything they (or a family link) point to
+    const kept = { categories: [], incomeSources: [], accounts: [] };
+    if (wipe) {
+        const [shared, links] = await Promise.all([
+            Entry.find({ userId, familyKind: { $exists: true } }).lean(),
+            FamilyLink.find({ $or: [{ fromUser: userId }, { toUser: userId }] }).lean(),
+        ]);
+        const ids = (list) => [...new Set(list.filter(Boolean).map(String))];
+        kept.categories = ids(shared.map((e) => e.categoryId));
+        kept.incomeSources = ids([...shared.map((e) => e.sourceId), ...links.flatMap((l) => [l.fromSourceId, l.toSourceId])]);
+        kept.accounts = ids([...shared.flatMap((e) => [e.accountId, e.fromAccount, e.toAccount]), ...links.flatMap((l) => [l.fromAccountId, l.toAccountId])]).filter((id) => mongoose.isValidObjectId(id));
+    }
+    // documents that are still there after the delete step
+    const present = (Model, keptIds) => Model.find({ userId, ...(wipe ? { _id: { $in: keptIds } } : {}) }).lean();
 
     // ---------- 1. build everything in memory (nothing is written yet)
-    const existingCats = merge ? await Category.find({ userId }).lean() : [];
-    const existingSrcs = merge ? await IncomeSource.find({ userId }).lean() : [];
+    const existingCats = await present(Category, kept.categories);
+    const existingSrcs = await present(IncomeSource, kept.incomeSources);
     const catByName = new Map(existingCats.map((c) => [low(c.name), c]));
     const srcByName = new Map(existingSrcs.map((s) => [`${s.kind}|${low(s.name)}`, s]));
     const catMap = new Map(); // old id -> new/matched id
@@ -78,6 +103,8 @@ const restore = asyncHandler(async (req, res) => {
     const newSrcs = [];
     const srcFixes = []; // fresh account: matched sources take the backup's "received in"
     const srcDiffers = []; // account with data: matched sources keep their own "received in" (names listed in the result)
+    const catFixes = []; // restoring settings: matched categories / accounts take the backup's details
+    const acctFixes = [];
     let catOrder = existingCats.reduce((m, c) => Math.max(m, c.order + 1), 0);
     let srcOrder = existingSrcs.reduce((m, s) => Math.max(m, s.order + 1), 0);
 
@@ -85,7 +112,15 @@ const restore = asyncHandler(async (req, res) => {
         const name = String(c?.name || c?.names?.en || c?.names?.bn || "").trim().slice(0, 60);
         if (!name || !c._id) return;
         const hit = catByName.get(low(name));
-        if (hit) return catMap.set(String(c._id), hit._id);
+        if (hit) {
+            if (applySettings) {
+                const set = { isActive: c.isActive !== false, isFocus: !!c.isFocus, monthlyBudget: Math.max(Number(c.monthlyBudget) || 0, 0) };
+                if (c.color) set.color = String(c.color).slice(0, 20);
+                if (Number.isFinite(c.order)) set.order = c.order;
+                catFixes.push({ _id: hit._id, set });
+            }
+            return catMap.set(String(c._id), hit._id);
+        }
         const doc = {
             _id: newId(),
             userId,
@@ -93,7 +128,7 @@ const restore = asyncHandler(async (req, res) => {
             names: { en: String(c.names?.en || "").slice(0, 60), bn: String(c.names?.bn || "").slice(0, 60) },
             color: String(c.color || "#7F7F7F").slice(0, 20),
             icon: String(c.icon || "").slice(0, 40),
-            order: merge ? catOrder++ : Number.isFinite(c.order) ? c.order : i,
+            order: !wipe ? catOrder++ : Number.isFinite(c.order) ? c.order : i,
             isActive: c.isActive !== false,
             isFocus: !!c.isFocus,
             monthlyBudget: Math.max(Number(c.monthlyBudget) || 0, 0),
@@ -111,10 +146,12 @@ const restore = asyncHandler(async (req, res) => {
         const hit = srcByName.get(`${kind}|${low(name)}`);
         if (hit) {
             srcMap.set(String(s._id), hit._id);
-            if (hit.receivedIn !== receivedIn) {
-                if (fresh) srcFixes.push({ _id: hit._id, receivedIn });
-                else srcDiffers.push(name);
-            }
+            if (applySettings) {
+                const set = { receivedIn, isActive: s.isActive !== false };
+                if (s.color) set.color = String(s.color).slice(0, 20);
+                if (Number.isFinite(s.order)) set.order = s.order;
+                srcFixes.push({ _id: hit._id, set });
+            } else if (hit.receivedIn !== receivedIn) srcDiffers.push(name);
             return;
         }
         const doc = {
@@ -127,7 +164,7 @@ const restore = asyncHandler(async (req, res) => {
             color: String(s.color || "#7F7F7F").slice(0, 20),
             group: ["earned", "family", "savings", "loan", "other"].includes(s.group) ? s.group : "other",
             countsAsIncome: kind === "income",
-            order: merge ? srcOrder++ : Number.isFinite(s.order) ? s.order : i,
+            order: !wipe ? srcOrder++ : Number.isFinite(s.order) ? s.order : i,
             isActive: s.isActive !== false,
         };
         srcMap.set(String(s._id), doc._id);
@@ -136,7 +173,7 @@ const restore = asyncHandler(async (req, res) => {
     });
 
     // extra accounts (bKash ...): matched by name when merging
-    const existingAccts = merge ? await Account.find({ userId }).lean() : [];
+    const existingAccts = await present(Account, kept.accounts);
     const acctByName = new Map(existingAccts.map((a) => [low(a.name), a]));
     const acctMap = new Map();
     const newAccts = [];
@@ -145,7 +182,15 @@ const restore = asyncHandler(async (req, res) => {
         const name = String(a?.name || a?.names?.en || a?.names?.bn || "").trim().slice(0, 60);
         if (!name || !a._id) return;
         const hit = acctByName.get(low(name));
-        if (hit) return acctMap.set(String(a._id), hit._id);
+        if (hit) {
+            if (applySettings && hit.kind !== "family") {
+                const set = { openingBalance: Number(a.openingBalance) || 0, isActive: a.isActive !== false };
+                if (a.color) set.color = String(a.color).slice(0, 20);
+                if (Number.isFinite(a.order)) set.order = a.order;
+                acctFixes.push({ _id: hit._id, set });
+            }
+            return acctMap.set(String(a._id), hit._id);
+        }
         const doc = {
             _id: newId(),
             userId,
@@ -154,7 +199,7 @@ const restore = asyncHandler(async (req, res) => {
             kind: ["mobile", "bank", "cash", "card", "other"].includes(a.kind) ? a.kind : "other",
             color: String(a.color || "#7F7F7F").slice(0, 20),
             openingBalance: Number(a.openingBalance) || 0,
-            order: merge ? acctOrder++ : Number.isFinite(a.order) ? a.order : i,
+            order: !wipe ? acctOrder++ : Number.isFinite(a.order) ? a.order : i,
             isActive: a.isActive !== false,
         };
         acctMap.set(String(a._id), doc._id);
@@ -204,12 +249,15 @@ const restore = asyncHandler(async (req, res) => {
         entryDocs.push(doc);
     });
 
-    // merge: skip entries that are already here (same rule as the Excel import)
+    // skip entries that are already here (same rule as the Excel import)
     let skippedDup = 0;
     let toInsert = entryDocs;
-    if (merge && entryDocs.length) {
+    if (entryDocs.length) {
         const dates = entryDocs.map((d) => d.dateKey).sort();
-        const existing = await Entry.find({ userId, deletedAt: null, dateKey: { $gte: dates[0], $lte: dates[dates.length - 1] } })
+        // only entries that will survive the delete step count as "already here"
+        const survivors = wipe ? { familyKind: { $exists: true } } : {};
+        const replaced = mode === "replacePeriod" ? { $or: [{ familyKind: { $exists: true } }, { dateKey: { $lt: range.from } }, { dateKey: { $gt: range.to } }] } : {};
+        const existing = await Entry.find({ userId, deletedAt: null, dateKey: { $gte: dates[0], $lte: dates[dates.length - 1] }, ...survivors, ...replaced })
             .select("type dateKey categoryId sourceId accountId fromBank fromAccount toAccount description amount person")
             .lean();
         const keyOf = (d) => [d.type, d.dateKey, d.amount, low(d.description), String(d.categoryId || d.sourceId || ""), String(d.accountId || ""), d.fromBank ? "bank" : "", String(d.fromAccount || ""), String(d.toAccount || ""), low(d.person)].join("|");
@@ -243,7 +291,9 @@ const restore = asyncHandler(async (req, res) => {
             },
         }));
 
-    const ruleDocs = !applySettings
+    const ruleKey = (r) => [r.type, String(r.categoryId || r.sourceId || ""), low(r.description), Number(r.amount), r.dayOfMonth].join("|");
+    const haveRules = new Set(wipe || !applySettings ? [] : (await RecurringEntry.find({ userId }).lean()).map(ruleKey));
+    let ruleDocs = !applySettings
         ? []
         : lists.recurringEntries
               .filter((r) => r && ["expense", "income", "withdrawal", "inflow"].includes(r.type) && MONTH_RE.test(r.startMonth || "") && Number.isFinite(Number(r.amount)) && Number(r.amount) !== 0)
@@ -261,17 +311,27 @@ const restore = asyncHandler(async (req, res) => {
                   lastDateKey: isValidDateKey(r.lastDateKey) ? r.lastDateKey : "",
               }))
               .filter((r) => (r.type === "expense" ? r.categoryId : r.type === "withdrawal" ? true : r.sourceId));
+    ruleDocs = ruleDocs.filter((r) => !haveRules.has(ruleKey(r)));
 
     // ---------- 2. write (one transaction)
     const counts = await atomic(async (session) => {
         const opt = session ? { session } : {};
-        if (!merge) {
+        if (wipe) {
             // one after another: a transaction must not run parallel operations
-            for (const Model of [Entry, MonthlyRecord, Category, IncomeSource, Account, RecurringEntry, EntryHistory]) await Model.deleteMany({ userId }, opt);
+            await Entry.deleteMany({ userId, familyKind: { $exists: false } }, opt);
+            for (const Model of [MonthlyRecord, RecurringEntry, EntryHistory]) await Model.deleteMany({ userId }, opt);
+            await Category.deleteMany({ userId, _id: { $nin: kept.categories } }, opt);
+            await IncomeSource.deleteMany({ userId, _id: { $nin: kept.incomeSources } }, opt);
+            await Account.deleteMany({ userId, _id: { $nin: kept.accounts } }, opt);
+        }
+        if (mode === "replacePeriod") {
+            await Entry.deleteMany({ userId, dateKey: { $gte: range.from, $lte: range.to }, familyKind: { $exists: false } }, opt);
         }
         if (newCats.length) await Category.insertMany(newCats, opt);
         if (newSrcs.length) await IncomeSource.insertMany(newSrcs, opt);
-        for (const f of srcFixes) await IncomeSource.updateOne({ _id: f._id, userId }, { $set: { receivedIn: f.receivedIn } }, opt);
+        for (const f of catFixes) await Category.updateOne({ _id: f._id, userId }, { $set: f.set }, opt);
+        for (const f of srcFixes) await IncomeSource.updateOne({ _id: f._id, userId }, { $set: f.set }, opt);
+        for (const f of acctFixes) await Account.updateOne({ _id: f._id, userId }, { $set: f.set }, opt);
         if (newAccts.length) await Account.insertMany(newAccts, opt);
         for (let i = 0; i < toInsert.length; i += 1000) await Entry.insertMany(toInsert.slice(i, i + 1000), opt);
         if (ruleDocs.length) await RecurringEntry.insertMany(ruleDocs, opt);
@@ -281,10 +341,10 @@ const restore = asyncHandler(async (req, res) => {
             const ops = monthDocs.map((m) => {
                 const { userId: u, monthKey, ...fields } = m;
                 // replace / fresh account: overwrite. merge into an account with data: only fill months that have no record yet.
-                return { updateOne: { filter: { userId: u, monthKey }, update: applySettings ? { $set: fields } : { $setOnInsert: fields }, upsert: true } };
+                return { updateOne: { filter: { userId: u, monthKey }, update: overwriteMonths ? { $set: fields } : { $setOnInsert: fields }, upsert: true } };
             });
             const r = await MonthlyRecord.bulkWrite(ops, opt);
-            months = (r.upsertedCount || 0) + (applySettings ? r.modifiedCount || 0 : 0);
+            months = (r.upsertedCount || 0) + (overwriteMonths ? r.modifiedCount || 0 : 0);
         }
 
         if (applySettings && backup.settings && typeof backup.settings === "object") {

@@ -370,7 +370,7 @@ const suggestions = asyncHandler(async (req, res) => {
 // (settings, categories and sources stay). Useful before importing the Excel file again.
 const deleteAll = asyncHandler(async (req, res) => {
     if (req.body?.confirm !== "DELETE") return bad(res, 'Send { "confirm": "DELETE" } to confirm');
-    const [entries, months] = await Promise.all([Entry.deleteMany({ userId: req.user._id }), MonthlyRecord.deleteMany({ userId: req.user._id }), EntryHistory.deleteMany({ userId: req.user._id })]);
+    const [entries, months] = await Promise.all([Entry.deleteMany({ userId: req.user._id, familyKind: { $exists: false } }), MonthlyRecord.deleteMany({ userId: req.user._id }), EntryHistory.deleteMany({ userId: req.user._id })]);
     res.json({ success: true, data: { entries: entries.deletedCount, months: months.deletedCount } });
 });
 
